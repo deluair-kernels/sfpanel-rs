@@ -1,7 +1,8 @@
 use sfpanel_core::{
-    cross_section_loglik_and_grad, fit_cross_section, fit_panel, panel_loglik_and_grad,
-    CrossSectionDist, CrossSectionSpec, DenseMatrix, FrontierType, KlhMethod, PanelModel,
-    PanelSpec,
+    cross_section_loglik_and_grad, fit_cross_section, fit_panel, ols_skewness_diagnostics,
+    optim::{minimize_lbfgs, OptimOptions},
+    panel_loglik_and_grad, summarize_scores, CrossSectionDist, CrossSectionSpec, DenseMatrix,
+    FrontierType, KlhMethod, PanelModel, PanelSpec, SfError,
 };
 
 struct SplitMix64(u64);
@@ -29,13 +30,20 @@ where
 {
     let mut x = theta.to_vec();
     for (j, &ag) in anal_grad.iter().enumerate() {
-        let h = 1e-6 * (1.0 + theta[j].abs());
+        // 4th-order Richardson extrapolation eliminates O(h^2) truncation and minimizes roundoff
+        let h = 1e-4 * (1.0 + theta[j].abs());
         x[j] = theta[j] + h;
-        let fp = f(&x);
+        let fp1 = f(&x);
         x[j] = theta[j] - h;
-        let fm = f(&x);
+        let fm1 = f(&x);
+        x[j] = theta[j] + 0.5 * h;
+        let fp2 = f(&x);
+        x[j] = theta[j] - 0.5 * h;
+        let fm2 = f(&x);
         x[j] = theta[j];
-        let fd = (fp - fm) / (2.0 * h);
+        let d1 = (fp1 - fm1) / (2.0 * h);
+        let d2 = (fp2 - fm2) / h;
+        let fd = (4.0 * d2 - d1) / 3.0;
         let diff = (ag - fd).abs();
         assert!(
             diff <= tol,
@@ -283,8 +291,23 @@ fn test_panel_analytical_gradients() {
     );
     let th_pl = vec![0.7, -0.3, -1.5, -2.0];
     let (_ll, g_pl) = panel_loglik_and_grad(&sp_pl, &th_pl).expect("pl grad");
-    assert_grad_matches_fd(&th_pl, &g_pl, 1e-7, |t| {
+    assert_grad_matches_fd(&th_pl, &g_pl, 1e-8, |t| {
         panel_loglik_and_grad(&sp_pl, t).expect("ll").0
+    });
+
+    // Pitt-Lee TN
+    let sp_pl_tn = PanelSpec::new(
+        y.clone(),
+        x.clone(),
+        ids.clone(),
+        time.clone(),
+        FrontierType::Production,
+        PanelModel::PittLeeTruncNormal,
+    );
+    let th_pl_tn = vec![0.7, -0.3, -1.5, -2.0, 0.25];
+    let (_ll, g_pl_tn) = panel_loglik_and_grad(&sp_pl_tn, &th_pl_tn).expect("pl_tn grad");
+    assert_grad_matches_fd(&th_pl_tn, &g_pl_tn, 1e-8, |t| {
+        panel_loglik_and_grad(&sp_pl_tn, t).expect("ll").0
     });
 
     // Battese-Coelli 92
@@ -298,9 +321,60 @@ fn test_panel_analytical_gradients() {
     );
     let th_bc = vec![0.7, -0.3, -1.5, -2.0, 0.2, 0.08];
     let (_ll, g_bc) = panel_loglik_and_grad(&sp_bc, &th_bc).expect("bc92 grad");
-    assert_grad_matches_fd(&th_bc, &g_bc, 1e-7, |t| {
+    assert_grad_matches_fd(&th_bc, &g_bc, 1e-8, |t| {
         panel_loglik_and_grad(&sp_bc, t).expect("ll").0
     });
+
+    // Karakaplan-Kutlu 2017 with k_end = 2 and k_end = 3 (testing off-diagonal L^-T * xi)
+    for k_end in [2usize, 3] {
+        let q_iv = k_end + 1;
+        let mut x_end = DenseMatrix::zeros(n, k_end);
+        let mut z_iv = DenseMatrix::zeros(n, q_iv);
+        for r in 0..n {
+            z_iv.set(r, 0, 1.0);
+            for q in 1..q_iv {
+                z_iv.set(r, q, rng.normal());
+            }
+            for m in 0..k_end {
+                x_end.set(r, m, 0.3 * z_iv.get(r, m + 1) + 0.5 * rng.normal());
+            }
+        }
+        let mut sp_kk = PanelSpec::new(
+            y.clone(),
+            x.clone(),
+            ids.clone(),
+            time.clone(),
+            FrontierType::Production,
+            PanelModel::KarakaplanKutlu2017,
+        );
+        sp_kk.x_endog = Some(x_end);
+        sp_kk.z_iv = Some(z_iv);
+        let n_pi = q_iv * k_end;
+        let n_chol = k_end * (k_end + 1) / 2;
+        let mut th_kk = vec![0.6, -0.3];
+        for m in 0..k_end {
+            th_kk.push(0.25 - 0.1 * (m as f64));
+        }
+        th_kk.push(-1.4); // gamma
+        th_kk.push(-1.8); // omega
+        for q in 0..n_pi {
+            th_kk.push(0.15 * ((q % 3) as f64 - 1.0));
+        }
+        for r in 0..k_end {
+            for c in 0..=r {
+                th_kk.push(if r == c {
+                    -0.4 + 0.1 * (r as f64)
+                } else {
+                    0.35
+                });
+            }
+        }
+        assert_eq!(th_kk.len(), 2 + k_end + 2 + n_pi + n_chol);
+        let (_ll, g_kk) = panel_loglik_and_grad(&sp_kk, &th_kk).expect("kk grad");
+        assert_grad_matches_fd(&th_kk, &g_kk, 1e-8, |t| {
+            panel_loglik_and_grad(&sp_kk, t).expect("ll").0
+        });
+    }
 
     // TFE CSW 2014
     let sp_csw = PanelSpec::new(
@@ -540,6 +614,11 @@ fn test_karakaplan_kutlu_endogeneity_correction_and_klh_decomposition() {
     assert_eq!(fit_3s.overall_efficiency.len(), np);
     assert!(fit_3s.sigma_eta.expect("sigma_eta") > 0.15);
     assert!(fit_3s.sigma_u > 0.15);
+    let expected_sum = summarize_scores(&fit_3s.efficiency);
+    assert!(
+        (fit_3s.efficiency_summary.mean_bc88_eff - expected_sum.mean_bc88_eff).abs() < 1e-12
+            && fit_3s.efficiency_summary.mean_bc88_eff > 0.0
+    );
 
     let mut sp_klhj = PanelSpec::new(
         yp,
@@ -579,4 +658,318 @@ fn test_error_guards() {
         PanelModel::TfeChenSchmidtWang2014,
     );
     assert!(fit_panel(&sp_t1).is_err());
+
+    // NaN / Inf in KK17 matrices and theta
+    let ok_x = DenseMatrix::from_rows(&[
+        vec![1.0, 0.5],
+        vec![1.0, 1.0],
+        vec![1.0, 1.5],
+        vec![1.0, 2.0],
+        vec![1.0, 2.5],
+        vec![1.0, 3.0],
+    ])
+    .expect("ok_x");
+    let bad_nan =
+        DenseMatrix::from_vec(6, 1, vec![1.0, f64::NAN, 1.5, 2.0, 2.5, 3.0]).expect("bad_nan");
+    let good_iv = DenseMatrix::from_rows(&[
+        vec![1.0, 0.1],
+        vec![1.0, 0.2],
+        vec![1.0, 0.3],
+        vec![1.0, 0.4],
+        vec![1.0, 0.5],
+        vec![1.0, 0.6],
+    ])
+    .expect("good_iv");
+    let mut sp_nan = PanelSpec::new(
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        ok_x.clone(),
+        vec![0, 0, 1, 1, 2, 2],
+        vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+        FrontierType::Production,
+        PanelModel::KarakaplanKutlu2017,
+    );
+    sp_nan.x_endog = Some(bad_nan);
+    sp_nan.z_iv = Some(good_iv.clone());
+    assert!(matches!(fit_panel(&sp_nan), Err(SfError::InvalidInput(_))));
+
+    sp_nan.x_endog = Some(
+        DenseMatrix::from_rows(&[
+            vec![0.5],
+            vec![1.0],
+            vec![1.5],
+            vec![2.0],
+            vec![2.5],
+            vec![3.0],
+        ])
+        .expect("ok_end"),
+    );
+    sp_nan.z_u = Some(
+        DenseMatrix::from_vec(6, 1, vec![1.0, f64::INFINITY, 1.0, 1.0, 1.0, 1.0]).expect("bad_zu"),
+    );
+    assert!(matches!(fit_panel(&sp_nan), Err(SfError::InvalidInput(_))));
+    assert!(matches!(
+        panel_loglik_and_grad(&sp_nan, &[0.0, 1.0, f64::NAN]),
+        Err(SfError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn test_prod_cost_symmetry_across_cs_and_panel_models() {
+    let mut rng = SplitMix64(808);
+    let n_firms = 40;
+    let t_per = 4;
+    let n = n_firms * t_per;
+    let mut x_cs = DenseMatrix::zeros(n, 3);
+    let mut x_no_int = DenseMatrix::zeros(n, 2);
+    let mut y_prod = Vec::with_capacity(n);
+    let mut ids = Vec::with_capacity(n);
+    let mut time = Vec::with_capacity(n);
+
+    for f in 0..n_firms {
+        let a_i = 0.25 * rng.normal();
+        for t in 0..t_per {
+            let x1 = rng.normal();
+            let x2 = rng.normal();
+            let r = f * t_per + t;
+            x_cs.set(r, 0, 1.0);
+            x_cs.set(r, 1, x1);
+            x_cs.set(r, 2, x2);
+            x_no_int.set(r, 0, x1);
+            x_no_int.set(r, 1, x2);
+            ids.push(f);
+            time.push(t as f64);
+            let v = 0.2 * rng.normal();
+            let u = 0.45 * rng.normal().abs();
+            y_prod.push(1.5 + 0.8 * x1 - 0.35 * x2 + a_i + v - u);
+        }
+    }
+    let y_cost: Vec<f64> = y_prod.iter().map(|&v| -v).collect();
+
+    // Cross-section Exponential & TruncatedNormal symmetry
+    for dist in [
+        CrossSectionDist::Exponential,
+        CrossSectionDist::TruncatedNormal,
+    ] {
+        let fp = fit_cross_section(&CrossSectionSpec::new(
+            y_prod.clone(),
+            x_cs.clone(),
+            FrontierType::Production,
+            dist,
+        ))
+        .expect("cs prod");
+        let fc = fit_cross_section(&CrossSectionSpec::new(
+            y_cost.clone(),
+            x_cs.clone(),
+            FrontierType::Cost,
+            dist,
+        ))
+        .expect("cs cost");
+        assert!((fp.log_lik - fc.log_lik).abs() < 1e-6);
+        for j in 0..3 {
+            assert!((fp.beta[j] + fc.beta[j]).abs() < 1e-4);
+        }
+    }
+
+    // Panel PittLee, BC92, CSW2014 exact symmetry; KLH2014 QMC symmetry
+    for (model, x_mat) in [
+        (PanelModel::PittLeeHalfNormal, &x_cs),
+        (PanelModel::BatteseCoelli92, &x_cs),
+        (PanelModel::TfeChenSchmidtWang2014, &x_no_int),
+    ] {
+        let sp_p = PanelSpec::new(
+            y_prod.clone(),
+            x_mat.clone(),
+            ids.clone(),
+            time.clone(),
+            FrontierType::Production,
+            model,
+        );
+        let mut sp_c = sp_p.clone();
+        sp_c.y = y_cost.clone();
+        sp_c.frontier = FrontierType::Cost;
+        let fp = fit_panel(&sp_p).expect("panel prod");
+        let fc = fit_panel(&sp_c).expect("panel cost");
+        assert!(
+            (fp.log_lik - fc.log_lik).abs() < 1e-5,
+            "model {:?} ll mismatch: {} vs {}",
+            model,
+            fp.log_lik,
+            fc.log_lik
+        );
+        for j in 0..fp.beta.len() {
+            assert!(
+                (fp.beta[j] + fc.beta[j]).abs() < 1e-4,
+                "model {:?} beta[{j}] mismatch: {} vs -{}",
+                model,
+                fp.beta[j],
+                fc.beta[j]
+            );
+        }
+    }
+
+    let mut sp_klh_p = PanelSpec::new(
+        y_prod,
+        x_cs.clone(),
+        ids.clone(),
+        time.clone(),
+        FrontierType::Production,
+        PanelModel::KlhFourComponent,
+    );
+    sp_klh_p.n_draws = 120;
+    let mut sp_klh_c = sp_klh_p.clone();
+    sp_klh_c.y = y_cost;
+    sp_klh_c.frontier = FrontierType::Cost;
+    let fkp = fit_panel(&sp_klh_p).expect("klh prod");
+    let fkc = fit_panel(&sp_klh_c).expect("klh cost");
+    // Slope coefficients (j >= 1) and log-likelihood agree cleanly under Production <-> Cost flip
+    assert!((fkp.log_lik - fkc.log_lik).abs() < 0.25);
+    for j in 1..fkp.beta.len() {
+        assert!(
+            (fkp.beta[j] + fkc.beta[j]).abs() < 0.02,
+            "KLH slope beta[{j}] symmetry mismatch: {} vs -{}",
+            fkp.beta[j],
+            fkc.beta[j]
+        );
+    }
+}
+
+#[test]
+fn test_wrong_skewness_boundary_and_unbalanced_panels() {
+    let mut rng = SplitMix64(909);
+    // 1. Skewness diagnostics + wrong-skewness boundary (sigma_u -> 0)
+    let n = 120;
+    let mut x = DenseMatrix::zeros(n, 2);
+    let mut y_wrong = Vec::with_capacity(n);
+    let mut e_vec = Vec::with_capacity(n);
+    for i in 0..n {
+        let x1 = rng.normal();
+        x.set(i, 0, 1.0);
+        x.set(i, 1, x1);
+        // Strongly positively skewed error (wrong skew for production)
+        let e = 0.05 * rng.normal() + 0.8 * rng.normal().abs();
+        e_vec.push(e);
+        y_wrong.push(1.0 + 0.8 * x1 + e);
+    }
+    let diag_prod = ols_skewness_diagnostics(&e_vec, 1.0);
+    assert!(diag_prod.wrong_skewness);
+    let diag_cost = ols_skewness_diagnostics(&e_vec, -1.0);
+    assert!(!diag_cost.wrong_skewness);
+
+    let fit_bd = fit_cross_section(&CrossSectionSpec::new(
+        y_wrong,
+        x,
+        FrontierType::Production,
+        CrossSectionDist::HalfNormal,
+    ))
+    .expect("wrong-skewness boundary fit should succeed cleanly");
+    assert!(fit_bd.skewness.wrong_skewness);
+    assert!(fit_bd.sigma_u < 1e-3);
+    assert!(fit_bd.efficiency_summary.mean_bc88_eff > 0.99);
+
+    // 2. Unbalanced panels (T_i in {2, 3, 5, 7}) in CSW2014, BC92, and KLH2014
+    let t_lengths = [2usize, 3, 5, 7];
+    let mut yu = Vec::new();
+    let mut xu_rows = Vec::new();
+    let mut xu_noint_rows = Vec::new();
+    let mut idu = Vec::new();
+    let mut timeu = Vec::new();
+    for f in 0..80 {
+        let t_len = t_lengths[f % t_lengths.len()];
+        let mu_i = 0.3 * rng.normal();
+        let eta_i = 0.35 * rng.normal().abs();
+        for t in 0..t_len {
+            let x1 = rng.normal();
+            let x2 = rng.normal();
+            xu_rows.push(vec![1.0, x1, x2]);
+            xu_noint_rows.push(vec![x1, x2]);
+            idu.push(f);
+            timeu.push((t + (f % 3)) as f64);
+            let v = 0.2 * rng.normal();
+            let u = 0.4 * rng.normal().abs();
+            yu.push(1.2 + 0.7 * x1 - 0.3 * x2 + mu_i - eta_i + v - u);
+        }
+    }
+    let xu = DenseMatrix::from_rows(&xu_rows).expect("xu");
+    let xu_ni = DenseMatrix::from_rows(&xu_noint_rows).expect("xu_ni");
+
+    let fit_csw_u = fit_panel(&PanelSpec::new(
+        yu.clone(),
+        xu_ni,
+        idu.clone(),
+        timeu.clone(),
+        FrontierType::Production,
+        PanelModel::TfeChenSchmidtWang2014,
+    ))
+    .expect("unbalanced csw");
+    assert!(fit_csw_u.converged);
+    assert!((fit_csw_u.beta[0] - 0.7).abs() < 0.08);
+
+    let fit_bc_u = fit_panel(&PanelSpec::new(
+        yu.clone(),
+        xu.clone(),
+        idu.clone(),
+        timeu.clone(),
+        FrontierType::Production,
+        PanelModel::BatteseCoelli92,
+    ))
+    .expect("unbalanced bc92");
+    assert!(fit_bc_u.converged);
+
+    let mut sp_klh_u = PanelSpec::new(
+        yu,
+        xu,
+        idu,
+        timeu,
+        FrontierType::Production,
+        PanelModel::KlhFourComponent,
+    );
+    sp_klh_u.n_draws = 60;
+    let fit_klh_u = fit_panel(&sp_klh_u).expect("unbalanced klh");
+    assert!(fit_klh_u.converged);
+    assert_eq!(fit_klh_u.persistent_efficiency.len(), 80);
+}
+
+#[test]
+fn test_bounded_minimize_lbfgs_d40() {
+    let d = 40;
+    let mut target = vec![0.0; d];
+    let mut bounds = vec![(-2.0, 2.0); d];
+    for i in 0..d {
+        // Put true unconstrained optimum outside [-2, 2] on first 10 and last 10 coords
+        target[i] = if i < 10 {
+            -5.0
+        } else if i >= 30 {
+            5.0
+        } else {
+            0.05 * ((i as f64) - 20.0)
+        };
+        bounds[i] = (-2.0, 2.0);
+    }
+    let opts = OptimOptions {
+        max_iter: 200,
+        grad_tol: 1e-8,
+        bounds: Some(bounds),
+        ..OptimOptions::default()
+    };
+    let start = vec![0.0; d];
+    let res = minimize_lbfgs(&start, &opts, |x| {
+        let mut f = 0.0;
+        let mut g = vec![0.0; d];
+        for i in 0..d {
+            let diff = x[i] - target[i];
+            f += 0.5 * diff * diff;
+            g[i] = diff;
+        }
+        Ok((f, g))
+    })
+    .expect("bounded lbfgs d=40");
+    assert!(res.converged, "grad_inf={}", res.grad_inf_norm);
+    for (i, &ti) in target.iter().enumerate() {
+        let expected = ti.clamp(-2.0, 2.0);
+        assert!(
+            (res.params[i] - expected).abs() < 1e-6,
+            "coord {i}: got {}, expected {expected}",
+            res.params[i]
+        );
+    }
 }

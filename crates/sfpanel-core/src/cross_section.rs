@@ -265,6 +265,11 @@ pub fn cross_section_loglik_and_grad(
     spec: &CrossSectionSpec,
     theta: &[f64],
 ) -> Result<(f64, Vec<f64>), SfError> {
+    if theta.iter().any(|v| !v.is_finite()) {
+        return Err(SfError::InvalidInput(
+            "theta contains non-finite values".into(),
+        ));
+    }
     let prep = prepare_cross_section(spec)?;
     let d = prep.k_x + prep.p_mu + prep.p_u + prep.p_v;
     if theta.len() != d {

@@ -579,8 +579,8 @@ pub fn ols_fit(x: &DenseMatrix, y: &[f64]) -> Result<OlsFit, SfError> {
             continue;
         }
         let inv_v = 2.0 / v_norm_sq;
-        // Apply reflector to remaining columns of R
-        for c in col..k {
+        // Apply reflector to remaining columns (col + 1)..k FIRST, keeping v = [v0, r_mat[(col+1)..n, col]] intact
+        for c in (col + 1)..k {
             let mut dot = v0 * r_mat.get(col, c);
             for row in (col + 1)..n {
                 dot += r_mat.get(row, col) * r_mat.get(row, c);
@@ -601,6 +601,11 @@ pub fn ols_fit(x: &DenseMatrix, y: &[f64]) -> Result<OlsFit, SfError> {
         qty[col] -= scale_y * v0;
         for (row, qv) in qty.iter_mut().enumerate().take(n).skip(col + 1) {
             *qv -= scale_y * r_mat.get(row, col);
+        }
+        // Finally update column `col` of R
+        r_mat.set(col, col, alpha);
+        for row in (col + 1)..n {
+            r_mat.set(row, col, 0.0);
         }
     }
 

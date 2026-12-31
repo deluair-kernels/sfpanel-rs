@@ -1952,6 +1952,7 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         let ols = ols_fit(&prep.x_all, &prep.y_all)?;
         let lr = (2.0 * (ll - ols.log_lik)).max(0.0);
 
+        let efficiency_summary = summarize_scores(&efficiency);
         return Ok(PanelFit {
             model: spec.model,
             frontier: spec.frontier,
@@ -1983,7 +1984,7 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
             efficiency,
             persistent_efficiency,
             overall_efficiency,
-            efficiency_summary: summarize_scores(&[]),
+            efficiency_summary,
             converged: step2_fit.converged && step3_fit.converged,
             grad_inf_norm: step2_fit.grad_inf_norm.max(step3_fit.grad_inf_norm),
             iterations: step2_fit.iterations + step3_fit.iterations,
@@ -2395,12 +2396,12 @@ fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfErro
 
         // Gradient wrt L entries: d(-0.5 * ||L^-1 eps||^2)/dL_{rc} = omega_inv_eps[r] * xi[c]
         let mut chol_idx = 0usize;
-        for r in 0..k_end {
-            for c in 0..=r {
-                let d_l = omega_inv_eps[r] * xi[c];
+        for (r, &o_r) in omega_inv_eps.iter().enumerate() {
+            for (c, &x_c) in xi.iter().enumerate().take(r + 1) {
+                let d_l = o_r * x_c;
                 if r == c {
-                    // Parameterized as log(L_rr) -> d/d(log L_rr) = -1 + L_rr * d_l = -1 + xi[r]^2
-                    grad[off_chol + chol_idx] += -1.0 + xi[r] * xi[r];
+                    // Parameterized as log(L_rr) -> d/d(log L_rr) = -1 + L_rr * d_l
+                    grad[off_chol + chol_idx] += -1.0 + l_mat.get(r, r) * d_l;
                 } else {
                     grad[off_chol + chol_idx] += d_l;
                 }
@@ -2421,22 +2422,22 @@ fn fit_karakaplan_kutlu(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     let z_iv = spec.z_iv.as_ref().ok_or_else(|| {
         SfError::InvalidInput("KarakaplanKutlu2017 requires z_iv instrument matrix".to_string())
     })?;
-    if x_end.rows != n || x_end.cols == 0 {
+    if x_end.rows != n || x_end.cols == 0 || x_end.data.iter().any(|v| !v.is_finite()) {
         return Err(SfError::InvalidInput(format!(
-            "x_endog shape {}x{} incompatible with n={n}",
+            "x_endog shape {}x{} incompatible with n={n} or contains non-finite values",
             x_end.rows, x_end.cols
         )));
     }
-    if z_iv.rows != n || z_iv.cols < x_end.cols {
+    if z_iv.rows != n || z_iv.cols < x_end.cols || z_iv.data.iter().any(|v| !v.is_finite()) {
         return Err(SfError::InvalidInput(format!(
-            "z_iv shape {}x{} incompatible with n={n} and k_end={}",
+            "z_iv shape {}x{} incompatible with n={n}, k_end={}, or contains non-finite values",
             z_iv.rows, z_iv.cols, x_end.cols
         )));
     }
     let z_u = match &spec.z_u {
         Some(m) => {
-            if m.rows != n || m.cols == 0 {
-                return Err(SfError::InvalidInput("invalid z_u dimensions".into()));
+            if m.rows != n || m.cols == 0 || m.data.iter().any(|v| !v.is_finite()) {
+                return Err(SfError::InvalidInput("invalid or non-finite z_u".into()));
             }
             m.clone()
         }
@@ -2444,8 +2445,8 @@ fn fit_karakaplan_kutlu(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     };
     let w_v = match &spec.w_v {
         Some(m) => {
-            if m.rows != n || m.cols == 0 {
-                return Err(SfError::InvalidInput("invalid w_v dimensions".into()));
+            if m.rows != n || m.cols == 0 || m.data.iter().any(|v| !v.is_finite()) {
+                return Err(SfError::InvalidInput("invalid or non-finite w_v".into()));
             }
             m.clone()
         }
@@ -2655,6 +2656,11 @@ fn fit_karakaplan_kutlu(spec: &PanelSpec) -> Result<PanelFit, SfError> {
 /// Evaluates panel log-likelihood and analytical gradient at an arbitrary parameter vector `theta`
 /// (useful for external verification against Python/SciPy numerical derivatives).
 pub fn panel_loglik_and_grad(spec: &PanelSpec, theta: &[f64]) -> Result<(f64, Vec<f64>), SfError> {
+    if theta.iter().any(|v| !v.is_finite()) {
+        return Err(SfError::InvalidInput(
+            "theta contains non-finite values".into(),
+        ));
+    }
     match spec.model {
         PanelModel::PittLeeHalfNormal => {
             let prep = prepare_panel(spec, false)?;
@@ -2708,12 +2714,31 @@ pub fn panel_loglik_and_grad(spec: &PanelSpec, theta: &[f64]) -> Result<(f64, Ve
                 .z_iv
                 .as_ref()
                 .ok_or_else(|| SfError::InvalidInput("KarakaplanKutlu2017 requires z_iv".into()))?;
+            if x_end.rows != n || x_end.cols == 0 || x_end.data.iter().any(|v| !v.is_finite()) {
+                return Err(SfError::InvalidInput(
+                    "invalid or non-finite x_endog".into(),
+                ));
+            }
+            if z_iv.rows != n || z_iv.cols < x_end.cols || z_iv.data.iter().any(|v| !v.is_finite())
+            {
+                return Err(SfError::InvalidInput("invalid or non-finite z_iv".into()));
+            }
             let z_u = match &spec.z_u {
-                Some(m) => m.clone(),
+                Some(m) => {
+                    if m.rows != n || m.cols == 0 || m.data.iter().any(|v| !v.is_finite()) {
+                        return Err(SfError::InvalidInput("invalid or non-finite z_u".into()));
+                    }
+                    m.clone()
+                }
                 None => DenseMatrix::from_vec(n, 1, vec![1.0; n])?,
             };
             let w_v = match &spec.w_v {
-                Some(m) => m.clone(),
+                Some(m) => {
+                    if m.rows != n || m.cols == 0 || m.data.iter().any(|v| !v.is_finite()) {
+                        return Err(SfError::InvalidInput("invalid or non-finite w_v".into()));
+                    }
+                    m.clone()
+                }
                 None => DenseMatrix::from_vec(n, 1, vec![1.0; n])?,
             };
             let kd = KkData {

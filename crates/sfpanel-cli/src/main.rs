@@ -1,4 +1,7 @@
+//! Command-line interface for `sfpanel-core` cross-sectional and panel Stochastic Frontier Analysis.
+
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 use std::collections::BTreeMap;
 use std::env;
@@ -188,6 +191,14 @@ fn load_csv(path: &str) -> Result<CsvTable, SfError> {
                     field
                 ))
             })?;
+            if !v.is_finite() {
+                return Err(SfError::ParseError(format!(
+                    "CSV row {} col '{}' non-finite float '{}'",
+                    line_idx + 2,
+                    headers[c],
+                    field
+                )));
+            }
             cols[c].push(v);
         }
         n_rows += 1;
@@ -558,6 +569,20 @@ fn panel_fit_to_json(fit: &PanelFit) -> JsonValue {
     map.insert("lr_p_value".into(), JsonValue::Number(fit.lr_p_value));
     map.insert("aic".into(), JsonValue::Number(fit.aic));
     map.insert("bic".into(), JsonValue::Number(fit.bic));
+
+    let mut sk = BTreeMap::new();
+    sk.insert("skewness".into(), JsonValue::Number(fit.skewness.skewness));
+    sk.insert("m3t_stat".into(), JsonValue::Number(fit.skewness.m3t_stat));
+    sk.insert(
+        "m3t_p_value".into(),
+        JsonValue::Number(fit.skewness.m3t_p_value),
+    );
+    sk.insert(
+        "wrong_skewness".into(),
+        JsonValue::Bool(fit.skewness.wrong_skewness),
+    );
+    map.insert("skewness".into(), JsonValue::Object(sk));
+
     map.insert("theta".into(), f64_vec_to_json(&fit.theta));
 
     let mut es = BTreeMap::new();
@@ -685,10 +710,16 @@ fn cmd_panel(args: &[String]) -> Result<(), SfError> {
         let x_arg = find_flag(args, "--x")
             .ok_or_else(|| SfError::InvalidInput("--csv requires --x <c1,c2,...>".into()))?;
         let x_cols: Vec<String> = x_arg.split(',').map(|s| s.trim().to_string()).collect();
-        let ids: Vec<usize> = csv_col(&tbl, &id_col)?
-            .iter()
-            .map(|&v| v.round() as usize)
-            .collect();
+        let id_vals = csv_col(&tbl, &id_col)?;
+        let mut ids = Vec::with_capacity(id_vals.len());
+        for (row_idx, &v) in id_vals.iter().enumerate() {
+            if !v.is_finite() || v < 0.0 || (v - v.round()).abs() > 1e-9 {
+                return Err(SfError::InvalidInput(format!(
+                    "invalid panel id '{v}' at row {row_idx}; expected non-negative integer"
+                )));
+            }
+            ids.push(v.round() as usize);
+        }
         let time = csv_col(&tbl, &time_col)?.to_vec();
         let y = csv_col(&tbl, &y_col)?.to_vec();
         let model = match find_flag(args, "--model") {

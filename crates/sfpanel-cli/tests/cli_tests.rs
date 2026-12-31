@@ -116,6 +116,58 @@ fn test_cli_panel_csv_and_error_exit() {
         parsed.get("model").and_then(|v| v.as_str()),
         Some("tfe_csw2014")
     );
+    assert!(
+        parsed
+            .get("skewness")
+            .and_then(|v| v.get("skewness"))
+            .and_then(|v| v.as_f64())
+            .is_some(),
+        "panel JSON output must include skewness diagnostics"
+    );
+
+    // Reject negative / fractional / NaN CSV IDs
+    for bad_id in ["-1", "1.5", "NaN"] {
+        let bad_csv = format!("id,time,y,x1\n{bad_id},1,2.0,1.0\n2,1,2.5,1.2\n2,2,3.0,1.5\n3,1,2.1,0.9\n3,2,2.7,1.4\n");
+        let bad_csv_path = temp_file(&format!("bad_id_{bad_id}.csv"));
+        fs::write(&bad_csv_path, bad_csv).expect("write bad csv");
+        let bad_res = Command::new(bin_path())
+            .args([
+                "panel",
+                "--csv",
+                bad_csv_path.to_str().expect("utf8"),
+                "--id",
+                "id",
+                "--time",
+                "time",
+                "--y",
+                "y",
+                "--x",
+                "x1",
+                "--model",
+                "pitt_lee_hn",
+            ])
+            .output()
+            .expect("run bad id csv");
+        fs::remove_file(&bad_csv_path).ok();
+        assert!(
+            !bad_res.status.success(),
+            "expected failure for id={bad_id}"
+        );
+    }
+
+    // Reject malformed JSON input
+    let bad_json_path = temp_file("bad.json");
+    fs::write(&bad_json_path, "{not valid json").expect("write bad json");
+    let bad_j = Command::new(bin_path())
+        .args([
+            "cross-section",
+            "--input",
+            bad_json_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run bad json");
+    fs::remove_file(&bad_json_path).ok();
+    assert!(!bad_j.status.success());
 
     let bad = Command::new(bin_path())
         .args(["unknown-cmd"])

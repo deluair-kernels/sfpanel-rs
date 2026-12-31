@@ -304,8 +304,36 @@ where
     if d <= 36 {
         return minimize_bfgs(start, opts, eval);
     }
+    let bounds = opts.bounds.as_deref();
+    let project = |v: &mut [f64]| {
+        if let Some(b) = bounds {
+            for (vi, &(lo, hi)) in v.iter_mut().zip(b.iter()) {
+                *vi = vi.clamp(lo, hi);
+            }
+        }
+    };
+    let proj_grad_norm = |xv: &[f64], gv: &[f64]| -> f64 {
+        if let Some(b) = bounds {
+            xv.iter()
+                .zip(gv.iter())
+                .zip(b.iter())
+                .fold(0.0_f64, |acc, ((&xi, &gi), &(lo, hi))| {
+                    let active_lo = xi <= lo + 1e-12 && gi > 0.0;
+                    let active_hi = xi >= hi - 1e-12 && gi < 0.0;
+                    if active_lo || active_hi {
+                        acc
+                    } else {
+                        acc.max(gi.abs())
+                    }
+                })
+        } else {
+            inf_norm(gv)
+        }
+    };
+
     let m = opts.lbfgs_memory.max(4);
     let mut x = start.to_vec();
+    project(&mut x);
     let (mut f, mut g) = eval(&x)?;
     let mut evals = 1usize;
     if !f.is_finite() || g.len() != d || g.iter().any(|v| !v.is_finite()) {
@@ -318,7 +346,7 @@ where
     let mut y_hist: Vec<Vec<f64>> = Vec::with_capacity(m);
     let mut rho_hist: Vec<f64> = Vec::with_capacity(m);
     let mut gamma = 1.0;
-    let mut converged = inf_norm(&g) <= opts.grad_tol;
+    let mut converged = proj_grad_norm(&x, &g) <= opts.grad_tol;
     let mut iters = 0usize;
 
     for iter in 0..opts.max_iter {
@@ -347,6 +375,14 @@ where
             }
         }
         let mut p: Vec<f64> = r.iter().map(|&v| -v).collect();
+        if let Some(b) = bounds {
+            for (i, pi) in p.iter_mut().enumerate() {
+                if (x[i] <= b[i].0 + 1e-12 && g[i] > 0.0) || (x[i] >= b[i].1 - 1e-12 && g[i] < 0.0)
+                {
+                    *pi = 0.0;
+                }
+            }
+        }
         let mut slope = dot(&g, &p);
         if !slope.is_finite() || slope >= 0.0 {
             s_hist.clear();
@@ -354,6 +390,15 @@ where
             rho_hist.clear();
             gamma = 1.0;
             p = g.iter().map(|&v| -v).collect();
+            if let Some(b) = bounds {
+                for (i, pi) in p.iter_mut().enumerate() {
+                    if (x[i] <= b[i].0 + 1e-12 && g[i] > 0.0)
+                        || (x[i] >= b[i].1 - 1e-12 && g[i] < 0.0)
+                    {
+                        *pi = 0.0;
+                    }
+                }
+            }
             slope = dot(&g, &p);
             if !slope.is_finite() || slope >= 0.0 {
                 break;
@@ -372,11 +417,20 @@ where
             for i in 0..d {
                 x_next[i] = x[i] + alpha * p[i];
             }
+            project(&mut x_next);
+            let dir_step = dot(
+                &g,
+                &x_next
+                    .iter()
+                    .zip(x.iter())
+                    .map(|(a, b)| a - b)
+                    .collect::<Vec<_>>(),
+            );
             if let Ok((fn_val, gn_val)) = eval(&x_next) {
                 evals += 1;
                 if fn_val.is_finite()
                     && gn_val.iter().all(|v| v.is_finite())
-                    && fn_val <= f + c1 * alpha * slope
+                    && (fn_val <= f + c1 * dir_step || fn_val < f)
                 {
                     f_next = fn_val;
                     g_next = gn_val;
@@ -389,19 +443,61 @@ where
             alpha *= 0.5;
         }
         if !accepted {
-            break;
+            // Projected steepest descent fallback
+            let g_inf = proj_grad_norm(&x, &g);
+            let sd_scale = if g_inf > 1.0 { 1.0 / g_inf } else { 1.0 };
+            let mut sd_dir: Vec<f64> = g.iter().map(|&v| -v * sd_scale).collect();
+            if let Some(b) = bounds {
+                for (i, pi) in sd_dir.iter_mut().enumerate() {
+                    if (x[i] <= b[i].0 + 1e-12 && g[i] > 0.0)
+                        || (x[i] >= b[i].1 - 1e-12 && g[i] < 0.0)
+                    {
+                        *pi = 0.0;
+                    }
+                }
+            }
+            let mut sd_alpha = 1.0;
+            for _ in 0..24 {
+                for i in 0..d {
+                    x_next[i] = x[i] + sd_alpha * sd_dir[i];
+                }
+                project(&mut x_next);
+                if let Ok((fn_val, gn_val)) = eval(&x_next) {
+                    evals += 1;
+                    if fn_val.is_finite() && gn_val.iter().all(|v| v.is_finite()) && fn_val < f {
+                        f_next = fn_val;
+                        g_next = gn_val;
+                        s_hist.clear();
+                        y_hist.clear();
+                        rho_hist.clear();
+                        gamma = 1.0;
+                        accepted = true;
+                        break;
+                    }
+                } else {
+                    evals += 1;
+                }
+                sd_alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
         }
 
         let s: Vec<f64> = x_next.iter().zip(x.iter()).map(|(a, b)| a - b).collect();
         let y: Vec<f64> = g_next.iter().zip(g.iter()).map(|(a, b)| a - b).collect();
         let sy = dot(&s, &y);
         let f_change = (f - f_next).abs();
+        let step_inf = inf_norm(&s);
         x = x_next;
         f = f_next;
         g = g_next;
 
-        let g_inf = inf_norm(&g);
-        if g_inf <= opts.grad_tol || (f_change <= opts.rel_tol * (1.0 + f.abs()) && g_inf <= 1e-4) {
+        let g_inf = proj_grad_norm(&x, &g);
+        if g_inf <= opts.grad_tol
+            || (f_change <= opts.rel_tol * (1.0 + f.abs()) && g_inf <= 1e-4)
+            || (step_inf <= 1e-13 && g_inf <= 1e-4)
+        {
             converged = true;
             break;
         }
@@ -422,7 +518,7 @@ where
     }
 
     let g_neg: Vec<f64> = g.iter().map(|&v| -v).collect();
-    let g_inf = inf_norm(&g_neg);
+    let g_inf = proj_grad_norm(&x, &g);
     Ok(OptimResult {
         params: x,
         log_lik: -f,
