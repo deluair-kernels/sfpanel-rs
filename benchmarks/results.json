@@ -1,36 +1,446 @@
 {
   "repo": "sfpanel-rs",
   "crate": "sfpanel",
+  "version": "sota-v2",
   "domain": "econometrics",
-  "measured_at_utc": "2026-12-31T01:56:51Z",
-  "primary_host": "m5",
-  "workload": "Greene (2005) TRE Halton QMC SMLE (250 panels x 6 periods = 1,500 obs, 100 Halton draws)",
-  "engines": {
-    "rust_m5": {
-      "median_ms": 575.394,
-      "scale_ms_median": 575.394,
-      "peak_rss_mib": 5.297,
-      "n_obs": 1500,
-      "threads": "auto (<= 8 via std::thread::scope)"
+  "measured_at_utc": "2026-12-31T06:54:29Z",
+  "hardware": {
+    "cpu": "Apple M4",
+    "cores": 10,
+    "ram_gib": 16.0,
+    "os": "Darwin 26.7.5 (arm64)"
+  },
+  "toolchain": {
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "rustflags": "-C target-cpu=native (release, lto=fat, codegen-units=1)",
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "clang_flags": "-O3 -mcpu=native -pthread -lm",
+    "stata": "StataNow 19.5 SE",
+    "r": "R version 4.6.2 (2026-10-29)",
+    "python": "Python 3.12.13 (numpy 2.6.0)"
+  },
+  "datasets": {
+    "cms_hcris_fy2024_sth.csv": {
+      "rows": 2977,
+      "sha256": "610e1b61c4cbe36a2cca7e1cf853f60874140638bb40924c62bf0945a63dcdf3"
     },
-    "python_m5": {
-      "median_ms": 3623.431,
-      "scale_ms_median": 3623.431,
-      "peak_rss_mib": 119.125,
-      "n_obs": 1500
+    "chilean.csv": {
+      "rows": 2544,
+      "panels": 497,
+      "sha256": "ba3db35eed094522dbdb55332f3bd2ec0299dc903e11773f545356e7582470de"
     }
   },
-  "speedups": {
-    "rust_vs_python": 6.3
+  "workloads": {
+    "cms_hcris_exp": {
+      "description": "CMS FY 2024 HCRIS US Short-Term Acute Care Hospitals Cost Frontier (Exponential)",
+      "dataset": "data/cms_hcris_fy2024_sth.csv",
+      "n_obs": 2977,
+      "k_params": 7,
+      "rust_inproc_ms": 2.2823,
+      "rust_cli_wall_ms": 10.0536,
+      "c_clang_inproc_ms": 24.057,
+      "python_inproc_ms": 8.8226,
+      "rust_ll": -1391.0301027612368,
+      "c_ll": -1391.0301027612365,
+      "python_ll": -1391.0301027612381,
+      "rust_theta": [
+        0.6533236426815924,
+        0.3764459115741712,
+        0.2573724662823636,
+        0.3026372141264698,
+        0.7191529387492533,
+        -2.306411393091216,
+        -2.7195315688149018
+      ],
+      "parity_vs_c_ll_diff": 2.2737367544323206e-13,
+      "parity_vs_python_ll_diff": 1.3642420526593924e-12,
+      "parity_vs_python_theta_max_diff": 1.6703594063471883e-10,
+      "r_inproc_ms": 9.0,
+      "r_ll": -1391.0301027623452,
+      "parity_vs_r_ll_diff": 1.1084466677857563e-09,
+      "stata_compute_ms": 28.0,
+      "stata_ll": -1391.0301027612386,
+      "parity_vs_stata_ll_diff": 1.8189894035458565e-12,
+      "stata_wall_ms": 1091.734,
+      "parity_vs_stata_theta_max_diff": 3.1259239641201475e-10,
+      "speedup_vs_c_clang": 10.54,
+      "speedup_vs_python": 3.87,
+      "speedup_vs_r": 3.94,
+      "speedup_vs_stata_compute": 12.27,
+      "speedup_vs_stata_wall": 478.35
+    },
+    "chilean_pitt_lee_tn": {
+      "description": "Chilean ENIA Manufacturing Plant Panel (Pitt-Lee 1981 Truncated-Normal RE)",
+      "dataset": "data/chilean.csv",
+      "n_obs": 2544,
+      "n_panels": 497,
+      "k_params": 8,
+      "rust_inproc_ms": 4.5024,
+      "rust_cli_wall_ms": 12.6355,
+      "c_clang_inproc_ms": 7.046,
+      "python_inproc_ms": 12.9189,
+      "rust_ll": -1253.4875344991615,
+      "c_ll": -1253.4875344991615,
+      "python_ll": -1253.487534499121,
+      "rust_theta": [
+        13.785924475629212,
+        0.08222668157038429,
+        0.11208863231193515,
+        0.08994190384400139,
+        0.24029180769917638,
+        -0.16542882994361324,
+        -2.593402717748351,
+        3.1204815339380043
+      ],
+      "parity_vs_c_ll_diff": 0.0,
+      "parity_vs_python_ll_diff": 4.0472514228895307e-11,
+      "parity_vs_python_theta_max_diff": 9.13144116765352e-07,
+      "r_inproc_ms": 16.0,
+      "r_ll": -1253.4875344991617,
+      "parity_vs_r_ll_diff": 2.2737367544323206e-13,
+      "stata_compute_ms": 221.0,
+      "stata_ll": -1253.4875345061785,
+      "parity_vs_stata_ll_diff": 7.016978997853585e-09,
+      "parity_vs_stata_theta_max_diff": 4.091915100445931e-05,
+      "speedup_vs_c_clang": 1.56,
+      "speedup_vs_python": 2.87,
+      "speedup_vs_r": 3.55,
+      "speedup_vs_stata_compute": 49.08
+    },
+    "chilean_tre_halton": {
+      "description": "Chilean ENIA Manufacturing Plant Panel Greene (2005) TRE Halton QMC SMLE (R = 100)",
+      "dataset": "data/chilean.csv",
+      "n_obs": 2544,
+      "n_panels": 497,
+      "n_draws": 100,
+      "k_params": 8,
+      "rust_inproc_ms": 196.3403,
+      "rust_cli_wall_ms": 267.4942,
+      "c_clang_inproc_ms": 534.591,
+      "python_inproc_ms": 1951.7194,
+      "rust_ll": -1240.0181742078155,
+      "c_ll": -1240.0181742078157,
+      "python_ll": -1240.0181742078153,
+      "rust_theta": [
+        11.026923007312158,
+        0.08104947105757607,
+        0.11388185582871417,
+        0.08768922117394944,
+        0.24210796861619988,
+        -2.3121663095228766,
+        -3.253173629601396,
+        0.07446237984942654
+      ],
+      "parity_vs_c_ll_diff": 2.2737367544323206e-13,
+      "parity_vs_python_ll_diff": 2.2737367544323206e-13,
+      "parity_vs_python_theta_max_diff": 7.405878577060321e-09,
+      "r_inproc_ms": 1724.0,
+      "r_ll": -1240.0181742078153,
+      "parity_vs_r_ll_diff": 2.2737367544323206e-13,
+      "speedup_vs_c_clang": 2.72,
+      "speedup_vs_python": 9.94,
+      "speedup_vs_r": 8.78
+    },
+    "scale_cms_100k": {
+      "description": "Large-Scale 100,000-Row Hospital Cost Frontier (Exponential, bootstrapped from CMS HCRIS FY 2024)",
+      "n_obs": 100000,
+      "k_params": 7,
+      "rust_inproc_ms": 126.8406,
+      "rust_cli_wall_ms": 283.7067,
+      "c_clang_inproc_ms": 9272.206,
+      "python_inproc_ms": 430.7172,
+      "rust_ll": -46685.803068348156,
+      "c_ll": -46685.803068348025,
+      "python_ll": -46685.80306834823,
+      "parity_vs_c_ll_diff": 1.3096723705530167e-10,
+      "parity_vs_python_ll_diff": 7.275957614183426e-11,
+      "r_inproc_ms": 464.0,
+      "r_ll": -46685.80306834919,
+      "parity_vs_r_ll_diff": 1.0331859812140465e-09,
+      "stata_compute_ms": 601.0,
+      "stata_ll": -46685.803068348265,
+      "parity_vs_stata_ll_diff": 1.0913936421275139e-10,
+      "speedup_vs_c_clang": 73.1,
+      "speedup_vs_python": 3.4,
+      "speedup_vs_r": 3.66,
+      "speedup_vs_stata_compute": 4.74
+    },
+    "scale_tre_10k": {
+      "description": "Large-Scale Greene (2005) TRE Halton SMLE (1,000 panels x 10 periods = 10,000 obs, R = 100 draws)",
+      "n_obs": 10000,
+      "n_panels": 1000,
+      "n_draws": 100,
+      "k_params": 8,
+      "rust_inproc_ms": 707.7693,
+      "rust_cli_wall_ms": 1167.5596,
+      "c_clang_inproc_ms": 1464.343,
+      "python_inproc_ms": 3719.5817,
+      "rust_ll": -3984.4334057478654,
+      "c_ll": -3984.433405747866,
+      "python_ll": -3984.507589460146,
+      "parity_vs_c_ll_diff": 4.547473508864641e-13,
+      "parity_vs_python_ll_diff": 0.07418371228050091,
+      "parity_vs_python_theta_max_diff": 0.11169866804224288,
+      "speedup_vs_c_clang": 2.07,
+      "speedup_vs_python": 5.26
+    }
+  },
+  "kernels": {
+    "chilean_tre_ll_grad_kernel": {
+      "description": "Single LL + analytical gradient pass (2,544 obs x 100 Halton draws = 254,400 evals, 8 threads)",
+      "rust_ms": 1.6858,
+      "c_clang_ms": 2.02,
+      "python_ms": 9.9222,
+      "rust_vs_c_clang": 1.2,
+      "rust_vs_python": 5.89,
+      "ll_diff_vs_c": 2.2737367544323206e-13
+    },
+    "scale_cms_100k_ll_grad_kernel": {
+      "description": "Single LL + analytical gradient pass (100,000 hospitals, Exponential Cost Frontier, 8 threads)",
+      "rust_ms": 0.6661,
+      "c_clang_ms": 0.7984,
+      "python_ms": 4.6913,
+      "rust_vs_c_clang": 1.2,
+      "rust_vs_python": 7.04,
+      "ll_diff_vs_c": 0.0
+    }
+  },
+  "engines": {
+    "rust_inproc": {
+      "median_ms": 707.7693,
+      "n_obs": 10000,
+      "threads": "auto (<= 8 via std::thread::scope)"
+    },
+    "c_clang_inproc": {
+      "median_ms": 1464.343,
+      "n_obs": 10000,
+      "threads": "8 pthreads (-O3 -mcpu=native)"
+    },
+    "python_inproc": {
+      "median_ms": 3719.5817,
+      "n_obs": 10000
+    }
   },
   "parity": {
-    "max_abs_diff": 2.8128800844129387e-08,
-    "max_rel_diff": 9.27242421347108e-09,
-    "ll_grad_max_abs_diff": 1.1368683772161603e-12,
-    "wang2002_mle_max_abs_diff": 4.76366146529017e-09,
-    "tre_halton_mle_max_abs_diff": 2.8128800844129387e-08,
-    "prod_vs_cost_beta_symmetry_diff": 0.0,
-    "csw2014_sigma_v_err": 0.02776082606630237,
+    "max_abs_diff": 9.13144116765352e-07,
+    "ll_max_abs_diff": 6.139089236967266e-12,
+    "ll_grad_max_abs_diff": 1.1813483524747426e-10,
+    "ll_grad_max_rel_diff": 1.1813483524747426e-10,
+    "cms_exp_vs_stata_ll_diff": 1.8189894035458565e-12,
+    "chilean_pl_tn_vs_stata_ll_diff": 7.016978997853585e-09,
+    "cms_exp_vce_se_max_diff_vs_stata": {
+      "oim": 8.08177102462615e-08,
+      "opg": 2.8350433112223072e-11,
+      "robust": 1.8478324020909653e-07,
+      "cluster": 2.2841357194547385e-07
+    },
+    "prod_vs_cost_beta_symmetry_diff": 9.2148511043888e-12,
+    "csw2014_sigma_v_err": 0.027760836699802338,
     "dummy_tfe_sigma_v_err": 0.2999991684712809
+  },
+  "empirical_findings": {
+    "cms_hcris_fy2024": {
+      "n_hospitals": 2977,
+      "ols_skewness": 1.1864,
+      "m3t_stat": 26.43,
+      "log_lik": -1391.0301,
+      "lr_stat_vs_ols": 559.92,
+      "wald_chi2_oim": 22931.16,
+      "wald_chi2_cluster": 3319.55,
+      "beta": [
+        0.65332,
+        0.37645,
+        0.25737,
+        0.30264,
+        0.71915
+      ],
+      "beta_se_oim": [
+        0.30854,
+        0.01696,
+        0.01027,
+        0.01875,
+        0.02896
+      ],
+      "beta_se_cluster": [
+        0.53947,
+        0.04462,
+        0.03583,
+        0.0402,
+        0.06759
+      ],
+      "sigma_u": 0.31562,
+      "sigma_v": 0.25672,
+      "lambda": 1.22944,
+      "mean_bc88_eff": 0.7637,
+      "median_bc88_eff": 0.8044,
+      "p10_bc88_eff": 0.5796,
+      "p90_bc88_eff": 0.8948,
+      "uhet_log_lik": -1389.3556,
+      "uhet_gamma": [
+        -2.41162,
+        0.13967,
+        0.1023
+      ],
+      "uhet_gamma_se": [
+        0.09134,
+        0.08972,
+        0.10575
+      ]
+    },
+    "chilean_manufacturing": {
+      "pitt_lee_tn": {
+        "n_obs": 2544,
+        "n_panels": 497,
+        "n_singletons_dropped": 0,
+        "log_lik": -1253.4875,
+        "beta": [
+          13.78592,
+          0.08223,
+          0.11209,
+          0.08994,
+          0.24029
+        ],
+        "beta_se": [
+          0.36896,
+          0.00737,
+          0.01037,
+          0.00838,
+          0.01051
+        ],
+        "sigma_u": 0.92061,
+        "sigma_v": 0.27343,
+        "sigma_alpha": null,
+        "sigma_eta": null,
+        "mu": 3.12048,
+        "eta": null,
+        "mean_bc88_eff": 0.0725,
+        "median_bc88_eff": 0.0451,
+        "p10_bc88_eff": 0.0147,
+        "p90_bc88_eff": 0.1252,
+        "converged": true
+      },
+      "bc92_hn": {
+        "n_obs": 2544,
+        "n_panels": 497,
+        "n_singletons_dropped": 0,
+        "log_lik": -1459.8197,
+        "beta": [
+          12.82426,
+          0.09078,
+          0.12904,
+          0.10441,
+          0.24247
+        ],
+        "beta_se": [
+          0.17204,
+          0.008,
+          0.0104,
+          0.00858,
+          0.01037
+        ],
+        "sigma_u": 2.48196,
+        "sigma_v": 0.2802,
+        "sigma_alpha": null,
+        "sigma_eta": null,
+        "mu": null,
+        "eta": 0.001102,
+        "mean_bc88_eff": 0.1516,
+        "median_bc88_eff": 0.1011,
+        "p10_bc88_eff": 0.0339,
+        "p90_bc88_eff": 0.2733,
+        "converged": true
+      },
+      "tfe_csw2014": {
+        "n_obs": 2453,
+        "n_panels": 406,
+        "n_singletons_dropped": 91,
+        "log_lik": -183.2375,
+        "beta": [
+          0.04798,
+          0.06419,
+          0.05679,
+          0.18383
+        ],
+        "beta_se": [
+          0.00696,
+          0.01001,
+          0.00817,
+          0.01013
+        ],
+        "sigma_u": 0.36291,
+        "sigma_v": 0.15864,
+        "sigma_alpha": null,
+        "sigma_eta": null,
+        "mu": null,
+        "eta": null,
+        "mean_bc88_eff": 0.7712,
+        "median_bc88_eff": 0.7953,
+        "p10_bc88_eff": 0.6309,
+        "p90_bc88_eff": 0.884,
+        "converged": true
+      },
+      "tre_halton": {
+        "n_obs": 2544,
+        "n_panels": 497,
+        "n_singletons_dropped": 0,
+        "log_lik": -1240.0182,
+        "beta": [
+          11.02692,
+          0.08105,
+          0.11388,
+          0.08769,
+          0.24211
+        ],
+        "beta_se": [
+          0.10007,
+          0.00729,
+          0.00952,
+          0.00811,
+          0.00943
+        ],
+        "sigma_u": 0.31472,
+        "sigma_v": 0.1966,
+        "sigma_alpha": 1.03793,
+        "sigma_eta": null,
+        "mu": null,
+        "eta": null,
+        "mean_bc88_eff": 0.794,
+        "median_bc88_eff": 0.808,
+        "p10_bc88_eff": 0.6943,
+        "p90_bc88_eff": 0.8826,
+        "converged": true
+      },
+      "klh_2014": {
+        "n_obs": 2453,
+        "n_panels": 406,
+        "n_singletons_dropped": 91,
+        "log_lik": -1102.4957,
+        "beta": [
+          11.35609,
+          0.07555,
+          0.09727,
+          0.08223,
+          0.21991
+        ],
+        "beta_se": [
+          0.10842,
+          0.0073,
+          0.00965,
+          0.00797,
+          0.00956
+        ],
+        "sigma_u": 0.33058,
+        "sigma_v": 0.18367,
+        "sigma_alpha": 1.11897,
+        "sigma_eta": 0.03687,
+        "mu": null,
+        "eta": null,
+        "mean_bc88_eff": 0.7863,
+        "median_bc88_eff": 0.8044,
+        "p10_bc88_eff": 0.6712,
+        "p90_bc88_eff": 0.8841,
+        "converged": true
+      }
+    }
   }
 }

@@ -26,6 +26,8 @@
 
 /// Cross-sectional Stochastic Frontier estimators and Wang (2002) marginal effects.
 pub mod cross_section;
+/// RFC-4180 CSV ingestion with missing-value handling and string-ID encoding.
+pub mod csv;
 /// Statistical distributions, special functions, quadrature, Halton QMC, and skewness tests.
 pub mod dist;
 /// Conditional inefficiency/efficiency scoring and Horrace-Schmidt (1996) confidence intervals.
@@ -34,27 +36,30 @@ pub mod efficiency;
 pub mod error;
 /// Minimal zero-dependency JSON parser and serializer.
 pub mod json;
-/// Contiguous dense linear algebra and OLS/QR primitives.
+/// Contiguous dense linear algebra, pivoted QR rank reduction, and OLS primitives.
 pub mod linalg;
-/// Multi-start BFGS/L-BFGS likelihood optimizer and Hessian covariance estimation.
+/// Multi-start BFGS/L-BFGS likelihood optimizer and OIM/OPG/Robust/Cluster VCE estimation.
 pub mod optim;
 /// Panel Stochastic Frontier estimators (Pitt-Lee, BC92, TFE CSW2014/Dummy, TRE, KLH14, KK17).
 pub mod panel;
 
 pub use cross_section::{
-    cross_section_loglik_and_grad, fit_cross_section, CrossSectionDist, CrossSectionFit,
-    CrossSectionSpec, FrontierType, WangMarginalEffect,
+    cross_section_loglik_and_grad, fit_cross_section, CrossSectionDist, CrossSectionEvaluator,
+    CrossSectionFit, CrossSectionSpec, FrontierType, WangMarginalEffect,
 };
+pub use csv::{matrix_from_columns, CsvExtraction, CsvMissingPolicy, CsvTable};
 pub use dist::{
     chi2_sf, halton_normal_draws, halton_uniform_draws, inv_mills, inv_mills_with_derivs,
-    inv_norm_cdf, log_norm_cdf, mixed_chi2_p_value, norm_cdf, norm_pdf, ols_skewness_diagnostics,
-    SkewnessDiagnostics,
+    inv_norm_cdf, log_norm_cdf, log_phi_and_mills, mixed_chi2_p_value, norm_cdf, norm_pdf,
+    ols_skewness_diagnostics, SkewnessDiagnostics,
 };
 pub use efficiency::{
     score_from_cond_trunc_norm, summarize_scores, EfficiencyScore, EfficiencySummary,
 };
 pub use error::SfError;
 pub use json::JsonValue;
-pub use linalg::{multi_ols_fit, ols_fit, DenseMatrix, OlsFit};
-pub use optim::{OptimOptions, OptimResult};
-pub use panel::{fit_panel, panel_loglik_and_grad, KlhMethod, PanelFit, PanelModel, PanelSpec};
+pub use linalg::{multi_ols_fit, ols_fit, pivoted_qr_reduce, DenseMatrix, OlsFit};
+pub use optim::{OptimOptions, OptimResult, VceType};
+pub use panel::{
+    fit_panel, panel_loglik_and_grad, KlhMethod, PanelEvaluator, PanelFit, PanelModel, PanelSpec,
+};

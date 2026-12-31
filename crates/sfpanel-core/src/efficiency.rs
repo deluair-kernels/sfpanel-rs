@@ -21,6 +21,25 @@ pub struct EfficiencyScore {
     pub hs_eff_upper: f64,
 }
 
+/// Fast evaluation of `(jlms_u, bc88_eff)` without computing Horrace-Schmidt CIs.
+/// Used inside QMC / quadrature posterior loops where CIs are computed once per observation.
+#[inline]
+pub fn jlms_and_bc88_only(mu_star: f64, sigma_star: f64) -> (f64, f64) {
+    let r = mu_star / sigma_star;
+    let (log_phi_r, mills_r) = crate::dist::log_phi_and_mills(r);
+    let jlms_u = if r >= -25.0 {
+        (mu_star + sigma_star * mills_r).max(0.0)
+    } else {
+        let inv_r2 = 1.0 / (r * r);
+        let rem = inv_r2 * (1.0 - inv_r2 * (3.0 - inv_r2 * (15.0 - inv_r2 * 105.0)));
+        (sigma_star * (-r * rem / (1.0 - rem))).max(0.0)
+    };
+    let log_phi_r_minus_s = log_norm_cdf(r - sigma_star);
+    let log_bc88 =
+        (-mu_star + 0.5 * sigma_star * sigma_star + log_phi_r_minus_s - log_phi_r).min(0.0);
+    (jlms_u, log_bc88.exp().clamp(0.0, 1.0))
+}
+
 /// Computes JLMS `E[u|e]`, BC88 `E[exp(-u)|e]`, and Horrace & Schmidt (1996) `(1 - alpha)`
 /// conditional confidence intervals given truncated-normal conditional parameters
 /// `u | e ~ N+(mu_star, sigma_star^2)`.
@@ -86,6 +105,16 @@ pub struct EfficiencySummary {
     pub mean_bc88_eff: f64,
     /// Minimum `bc88_eff`.
     pub min_bc88_eff: f64,
+    /// 10th percentile of `bc88_eff`.
+    pub p10_bc88_eff: f64,
+    /// 25th percentile of `bc88_eff`.
+    pub p25_bc88_eff: f64,
+    /// Median (50th percentile) of `bc88_eff`.
+    pub median_bc88_eff: f64,
+    /// 75th percentile of `bc88_eff`.
+    pub p75_bc88_eff: f64,
+    /// 90th percentile of `bc88_eff`.
+    pub p90_bc88_eff: f64,
     /// Maximum `bc88_eff`.
     pub max_bc88_eff: f64,
     /// Mean `jlms_u`.
@@ -94,12 +123,32 @@ pub struct EfficiencySummary {
     pub mean_jlms_eff: f64,
 }
 
+fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = (pos.floor() as usize).min(n - 1);
+    let hi = (pos.ceil() as usize).min(n - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
 /// Computes summary statistics over efficiency scores.
 pub fn summarize_scores(scores: &[EfficiencyScore]) -> EfficiencySummary {
     if scores.is_empty() {
         return EfficiencySummary {
             mean_bc88_eff: 0.0,
             min_bc88_eff: 0.0,
+            p10_bc88_eff: 0.0,
+            p25_bc88_eff: 0.0,
+            median_bc88_eff: 0.0,
+            p75_bc88_eff: 0.0,
+            p90_bc88_eff: 0.0,
             max_bc88_eff: 0.0,
             mean_jlms_u: 0.0,
             mean_jlms_eff: 0.0,
@@ -109,19 +158,23 @@ pub fn summarize_scores(scores: &[EfficiencyScore]) -> EfficiencySummary {
     let mut sum_bc = 0.0;
     let mut sum_u = 0.0;
     let mut sum_je = 0.0;
-    let mut min_bc = f64::INFINITY;
-    let mut max_bc = f64::NEG_INFINITY;
+    let mut sorted_bc = Vec::with_capacity(scores.len());
     for s in scores {
         sum_bc += s.bc88_eff;
         sum_u += s.jlms_u;
         sum_je += s.jlms_eff;
-        min_bc = min_bc.min(s.bc88_eff);
-        max_bc = max_bc.max(s.bc88_eff);
+        sorted_bc.push(s.bc88_eff);
     }
+    sorted_bc.sort_by(f64::total_cmp);
     EfficiencySummary {
         mean_bc88_eff: sum_bc / n,
-        min_bc88_eff: min_bc,
-        max_bc88_eff: max_bc,
+        min_bc88_eff: sorted_bc[0],
+        p10_bc88_eff: sorted_quantile(&sorted_bc, 0.10),
+        p25_bc88_eff: sorted_quantile(&sorted_bc, 0.25),
+        median_bc88_eff: sorted_quantile(&sorted_bc, 0.50),
+        p75_bc88_eff: sorted_quantile(&sorted_bc, 0.75),
+        p90_bc88_eff: sorted_quantile(&sorted_bc, 0.90),
+        max_bc88_eff: sorted_bc[sorted_bc.len() - 1],
         mean_jlms_u: sum_u / n,
         mean_jlms_eff: sum_je / n,
     }

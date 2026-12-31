@@ -175,3 +175,76 @@ fn test_cli_panel_csv_and_error_exit() {
         .expect("run bad");
     assert!(!bad.status.success());
 }
+
+#[test]
+fn test_cli_real_csv_vce_and_bench_subcommand() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root")
+        .to_path_buf();
+    let cms_csv = repo_root.join("data/cms_hcris_fy2024_sth.csv");
+
+    let out = Command::new(bin_path())
+        .args([
+            "cross-section",
+            "--csv",
+            cms_csv.to_str().expect("utf8"),
+            "--y",
+            "ln(total_costs)",
+            "--x",
+            "ln(discharges),ln(outpatient_charges),ln(beds),ln(wage_fte)",
+            "--frontier",
+            "cost",
+            "--dist",
+            "exponential",
+            "--vce",
+            "cluster",
+            "--cluster",
+            "state",
+        ])
+        .output()
+        .expect("run cms csv");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = JsonValue::parse(&String::from_utf8_lossy(&out.stdout)).expect("valid json");
+    assert_eq!(parsed.get("vce").and_then(|v| v.as_str()), Some("cluster"));
+    assert_eq!(parsed.get("n_obs").and_then(|v| v.as_usize()), Some(2977));
+
+    // Also test in-process bench subcommand
+    let json_req = r#"{
+        "frontier": "production",
+        "dist": "half_normal",
+        "y": [2.1, 2.9, 3.2, 4.0, 4.1, 4.9, 5.1, 5.8, 6.2, 6.9, 7.2, 7.9],
+        "x": [
+            [1.0, 0.0], [1.0, 1.0], [1.0, 1.5], [1.0, 2.2],
+            [1.0, 2.5], [1.0, 3.1], [1.0, 3.4], [1.0, 4.0],
+            [1.0, 4.5], [1.0, 5.1], [1.0, 5.5], [1.0, 6.0]
+        ]
+    }"#;
+    let in_path = temp_file("bench.json");
+    fs::write(&in_path, json_req).expect("write bench json");
+    let bench_out = Command::new(bin_path())
+        .args([
+            "bench",
+            "--input",
+            in_path.to_str().expect("utf8"),
+            "--runs",
+            "3",
+            "--warmup",
+            "1",
+        ])
+        .output()
+        .expect("run bench");
+    fs::remove_file(&in_path).ok();
+    assert!(
+        bench_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+    let bjson = JsonValue::parse(&String::from_utf8_lossy(&bench_out.stdout)).expect("bench json");
+    assert!(bjson.get("median_ms").and_then(|v| v.as_f64()).is_some());
+}

@@ -7,11 +7,14 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::process;
+use std::time::Instant;
 
 use sfpanel_core::{
-    cross_section_loglik_and_grad, fit_cross_section, fit_panel, panel_loglik_and_grad,
-    CrossSectionDist, CrossSectionFit, CrossSectionSpec, DenseMatrix, EfficiencyScore,
-    FrontierType, JsonValue, KlhMethod, OptimOptions, PanelFit, PanelModel, PanelSpec, SfError,
+    cross_section_loglik_and_grad, fit_cross_section, fit_panel, matrix_from_columns,
+    panel_loglik_and_grad, CrossSectionDist, CrossSectionEvaluator, CrossSectionFit,
+    CrossSectionSpec, CsvMissingPolicy, CsvTable, DenseMatrix, EfficiencyScore, FrontierType,
+    JsonValue, KlhMethod, OptimOptions, PanelEvaluator, PanelFit, PanelModel, PanelSpec, SfError,
+    VceType,
 };
 
 fn main() {
@@ -32,8 +35,9 @@ fn run() -> Result<(), SfError> {
         "cross-section" => cmd_cross_section(&args[1..]),
         "panel" => cmd_panel(&args[1..]),
         "eval-ll" => cmd_eval_ll(&args[1..]),
+        "bench" => cmd_bench(&args[1..]),
         other => Err(SfError::InvalidInput(format!(
-            "unknown subcommand '{other}'; expected cross-section, panel, or eval-ll"
+            "unknown subcommand '{other}'; expected cross-section, panel, eval-ll, or bench"
         ))),
     }
 }
@@ -44,10 +48,11 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \tsfpanel cross-section --input <request.json> [--out <output.json>]\n\
-         \tsfpanel cross-section --csv <data.csv> --y <col> --x <c1,c2,...> [--frontier production|cost] [--dist half_normal|exponential|truncated_normal] [--z-mu <c1,...>] [--z-u <c1,...>] [--w-v <c1,...>] [--out <output.json>]\n\
+         \tsfpanel cross-section --csv <data.csv> --y <col|ln(col)> --x <c1,c2,...> [--frontier production|cost] [--dist half_normal|exponential|truncated_normal] [--z-mu <c1,...>] [--z-u <c1,...>] [--w-v <c1,...>] [--vce oim|opg|robust|cluster] [--cluster <col>] [--drop-missing] [--drop-collinear] [--out <output.json>]\n\
          \tsfpanel panel --input <request.json> [--out <output.json>]\n\
-         \tsfpanel panel --csv <data.csv> --id <col> --time <col> --y <col> --x <c1,c2,...> --model <pitt_lee_hn|pitt_lee_tn|bc92|tfe_csw2014|tfe_dummy|tre_halton|klh_2014|kk17> [--frontier production|cost] [--n-draws 200] [--out <output.json>]\n\
-         \tsfpanel eval-ll --input <request.json>"
+         \tsfpanel panel --csv <data.csv> --id <col> --time <col> --y <col|ln(col)> --x <c1,c2,...> --model <pitt_lee_hn|pitt_lee_tn|bc92|bc92_hn|tfe_csw2014|tfe_dummy|tre_halton|klh_2014|kk17> [--frontier production|cost] [--n-draws 200] [--vce oim|opg|robust|cluster] [--drop-missing] [--drop-singletons] [--out <output.json>]\n\
+         \tsfpanel eval-ll --input <request.json>\n\
+         \tsfpanel bench --input <request.json> [--runs 9] [--warmup 1] [--out <output.json>]"
     );
 }
 
@@ -58,6 +63,10 @@ fn find_flag(args: &[String], flag: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
 }
 
 fn parse_frontier(s: &str) -> Result<FrontierType, SfError> {
@@ -81,11 +90,24 @@ fn parse_cs_dist(s: &str) -> Result<CrossSectionDist, SfError> {
     }
 }
 
+fn parse_vce(s: &str) -> Result<VceType, SfError> {
+    match s.to_ascii_lowercase().as_str() {
+        "oim" | "hessian" => Ok(VceType::Oim),
+        "opg" | "bhhh" => Ok(VceType::Opg),
+        "robust" | "hc0" | "hc1" | "sandwich" => Ok(VceType::Robust),
+        "cluster" | "crv1" => Ok(VceType::Cluster),
+        other => Err(SfError::InvalidInput(format!(
+            "invalid vce '{other}'; expected oim, opg, robust, or cluster"
+        ))),
+    }
+}
+
 fn parse_panel_model(s: &str) -> Result<PanelModel, SfError> {
     match s.to_ascii_lowercase().as_str() {
         "pitt_lee_hn" | "pitt-lee-hn" | "pl_hn" => Ok(PanelModel::PittLeeHalfNormal),
-        "pitt_lee_tn" | "pitt-lee-tn" | "pl_tn" => Ok(PanelModel::PittLeeTruncNormal),
-        "battese_coelli_92" | "bc92" => Ok(PanelModel::BatteseCoelli92),
+        "pitt_lee_tn" | "pitt-lee-tn" | "pl_tn" | "ti" => Ok(PanelModel::PittLeeTruncNormal),
+        "battese_coelli_92" | "bc92" | "tvd" => Ok(PanelModel::BatteseCoelli92),
+        "battese_coelli_92_hn" | "bc92_hn" => Ok(PanelModel::BatteseCoelli92HalfNormal),
         "tfe_csw2014" | "csw2014" | "tfe" => Ok(PanelModel::TfeChenSchmidtWang2014),
         "tfe_dummy" | "dummy_tfe" => Ok(PanelModel::TfeDummy),
         "tre_halton" | "tre" => Ok(PanelModel::TreHalton),
@@ -150,96 +172,11 @@ fn parse_matrix(val: &JsonValue, name: &str) -> Result<DenseMatrix, SfError> {
     DenseMatrix::from_rows(&rows)
 }
 
-struct CsvTable {
-    headers: Vec<String>,
-    cols: Vec<Vec<f64>>,
-    n_rows: usize,
-}
-
-fn load_csv(path: &str) -> Result<CsvTable, SfError> {
-    let content = fs::read_to_string(path)
-        .map_err(|e| SfError::ParseError(format!("failed to read CSV '{path}': {e}")))?;
-    let mut lines = content.lines().filter(|l| !l.trim().is_empty());
-    let header_line = lines
-        .next()
-        .ok_or_else(|| SfError::ParseError("CSV file is empty".to_string()))?;
-    let headers: Vec<String> = header_line
-        .split(',')
+fn split_cols(arg: &str) -> Vec<String> {
+    arg.split(',')
         .map(|s| s.trim().to_string())
-        .collect();
-    if headers.is_empty() {
-        return Err(SfError::ParseError("CSV has no columns".to_string()));
-    }
-    let mut cols: Vec<Vec<f64>> = vec![Vec::new(); headers.len()];
-    let mut n_rows = 0usize;
-    for (line_idx, line) in lines.enumerate() {
-        let fields: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if fields.len() != headers.len() {
-            return Err(SfError::ParseError(format!(
-                "CSV row {} has {} fields, expected {}",
-                line_idx + 2,
-                fields.len(),
-                headers.len()
-            )));
-        }
-        for (c, field) in fields.iter().enumerate() {
-            let v = field.parse::<f64>().map_err(|_| {
-                SfError::ParseError(format!(
-                    "CSV row {} col '{}' invalid float '{}'",
-                    line_idx + 2,
-                    headers[c],
-                    field
-                ))
-            })?;
-            if !v.is_finite() {
-                return Err(SfError::ParseError(format!(
-                    "CSV row {} col '{}' non-finite float '{}'",
-                    line_idx + 2,
-                    headers[c],
-                    field
-                )));
-            }
-            cols[c].push(v);
-        }
-        n_rows += 1;
-    }
-    Ok(CsvTable {
-        headers,
-        cols,
-        n_rows,
-    })
-}
-
-fn csv_col<'a>(tbl: &'a CsvTable, name: &str) -> Result<&'a [f64], SfError> {
-    let idx = tbl
-        .headers
-        .iter()
-        .position(|h| h == name)
-        .ok_or_else(|| SfError::InvalidInput(format!("column '{name}' not found in CSV")))?;
-    Ok(&tbl.cols[idx])
-}
-
-fn csv_matrix(
-    tbl: &CsvTable,
-    col_names: &[String],
-    add_const: bool,
-) -> Result<DenseMatrix, SfError> {
-    let ncols = col_names.len() + usize::from(add_const);
-    let mut mat = DenseMatrix::zeros(tbl.n_rows, ncols);
-    let mut c_offset = 0usize;
-    if add_const {
-        for r in 0..tbl.n_rows {
-            mat.set(r, 0, 1.0);
-        }
-        c_offset = 1;
-    }
-    for (j, name) in col_names.iter().enumerate() {
-        let col = csv_col(tbl, name)?;
-        for (r, &v) in col.iter().enumerate() {
-            mat.set(r, c_offset + j, v);
-        }
-    }
-    Ok(mat)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn parse_cs_spec_from_json(root: &JsonValue) -> Result<CrossSectionSpec, SfError> {
@@ -291,6 +228,20 @@ fn parse_cs_spec_from_json(root: &JsonValue) -> Result<CrossSectionSpec, SfError
     }
     if let Some(v) = root.get("w_v_names") {
         spec.w_v_names = Some(parse_str_vec(v, "w_v_names")?);
+    }
+    if let Some(s) = root.get("vce").and_then(|v| v.as_str()) {
+        spec.vce = parse_vce(s)?;
+    }
+    if let Some(v) = root.get("clusters") {
+        if !matches!(v, JsonValue::Null) {
+            spec.clusters = Some(parse_usize_vec(v, "clusters")?);
+        }
+    }
+    if let Some(dc) = root.get("drop_collinear").and_then(|v| match v {
+        JsonValue::Bool(b) => Some(*b),
+        _ => None,
+    }) {
+        spec.drop_collinear = dc;
     }
     spec.optim = parse_optim(root);
     Ok(spec)
@@ -361,6 +312,15 @@ fn parse_panel_spec_from_json(root: &JsonValue) -> Result<PanelSpec, SfError> {
             spec.w_v = Some(parse_matrix(v, "w_v")?);
         }
     }
+    if let Some(s) = root.get("vce").and_then(|v| v.as_str()) {
+        spec.vce = parse_vce(s)?;
+    }
+    if let Some(ds) = root.get("drop_singletons").and_then(|v| match v {
+        JsonValue::Bool(b) => Some(*b),
+        _ => None,
+    }) {
+        spec.drop_singletons = ds;
+    }
     spec.optim = parse_optim(root);
     Ok(spec)
 }
@@ -378,6 +338,10 @@ fn parse_optim(root: &JsonValue) -> OptimOptions {
 
 fn f64_vec_to_json(v: &[f64]) -> JsonValue {
     JsonValue::Array(v.iter().map(|&x| JsonValue::Number(x)).collect())
+}
+
+fn usize_vec_to_json(v: &[usize]) -> JsonValue {
+    JsonValue::Array(v.iter().map(|&x| JsonValue::Number(x as f64)).collect())
 }
 
 fn eff_vec_to_json(scores: &[EfficiencyScore]) -> JsonValue {
@@ -399,14 +363,41 @@ fn eff_vec_to_json(scores: &[EfficiencyScore]) -> JsonValue {
     )
 }
 
-fn cs_fit_to_json(fit: &CrossSectionFit) -> JsonValue {
+fn eff_summary_to_json(es: &sfpanel_core::EfficiencySummary) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("mean_bc88_eff".into(), JsonValue::Number(es.mean_bc88_eff));
+    m.insert("min_bc88_eff".into(), JsonValue::Number(es.min_bc88_eff));
+    m.insert("p10_bc88_eff".into(), JsonValue::Number(es.p10_bc88_eff));
+    m.insert("p25_bc88_eff".into(), JsonValue::Number(es.p25_bc88_eff));
+    m.insert(
+        "median_bc88_eff".into(),
+        JsonValue::Number(es.median_bc88_eff),
+    );
+    m.insert("p75_bc88_eff".into(), JsonValue::Number(es.p75_bc88_eff));
+    m.insert("p90_bc88_eff".into(), JsonValue::Number(es.p90_bc88_eff));
+    m.insert("max_bc88_eff".into(), JsonValue::Number(es.max_bc88_eff));
+    m.insert("mean_jlms_u".into(), JsonValue::Number(es.mean_jlms_u));
+    m.insert("mean_jlms_eff".into(), JsonValue::Number(es.mean_jlms_eff));
+    JsonValue::Object(m)
+}
+
+fn cs_fit_to_json(fit: &CrossSectionFit, n_dropped_missing: usize) -> JsonValue {
     let mut map = BTreeMap::new();
     map.insert(
         "frontier".into(),
         JsonValue::String(fit.frontier.as_str().into()),
     );
     map.insert("dist".into(), JsonValue::String(fit.dist.as_str().into()));
+    map.insert("vce".into(), JsonValue::String(fit.vce.as_str().into()));
     map.insert("n_obs".into(), JsonValue::Number(fit.n_obs as f64));
+    map.insert(
+        "n_dropped_missing".into(),
+        JsonValue::Number(n_dropped_missing as f64),
+    );
+    map.insert(
+        "dropped_x_cols".into(),
+        usize_vec_to_json(&fit.dropped_x_cols),
+    );
     map.insert("beta".into(), f64_vec_to_json(&fit.beta));
     map.insert("beta_se".into(), f64_vec_to_json(&fit.beta_se));
     map.insert("delta".into(), f64_vec_to_json(&fit.delta));
@@ -428,6 +419,9 @@ fn cs_fit_to_json(fit: &CrossSectionFit) -> JsonValue {
         JsonValue::Number(fit.lr_stat_vs_ols),
     );
     map.insert("lr_p_value".into(), JsonValue::Number(fit.lr_p_value));
+    map.insert("wald_chi2".into(), JsonValue::Number(fit.wald_chi2));
+    map.insert("wald_df".into(), JsonValue::Number(fit.wald_df as f64));
+    map.insert("wald_p_value".into(), JsonValue::Number(fit.wald_p_value));
     map.insert("aic".into(), JsonValue::Number(fit.aic));
     map.insert("bic".into(), JsonValue::Number(fit.bic));
 
@@ -444,28 +438,10 @@ fn cs_fit_to_json(fit: &CrossSectionFit) -> JsonValue {
     );
     map.insert("skewness".into(), JsonValue::Object(sk));
 
-    let mut es = BTreeMap::new();
-    es.insert(
-        "mean_bc88_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.mean_bc88_eff),
+    map.insert(
+        "efficiency_summary".into(),
+        eff_summary_to_json(&fit.efficiency_summary),
     );
-    es.insert(
-        "min_bc88_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.min_bc88_eff),
-    );
-    es.insert(
-        "max_bc88_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.max_bc88_eff),
-    );
-    es.insert(
-        "mean_jlms_u".into(),
-        JsonValue::Number(fit.efficiency_summary.mean_jlms_u),
-    );
-    es.insert(
-        "mean_jlms_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.mean_jlms_eff),
-    );
-    map.insert("efficiency_summary".into(), JsonValue::Object(es));
     map.insert("efficiency".into(), eff_vec_to_json(&fit.efficiency));
 
     let mes = JsonValue::Array(
@@ -508,15 +484,24 @@ fn cs_fit_to_json(fit: &CrossSectionFit) -> JsonValue {
     JsonValue::Object(map)
 }
 
-fn panel_fit_to_json(fit: &PanelFit) -> JsonValue {
+fn panel_fit_to_json(fit: &PanelFit, n_dropped_missing: usize) -> JsonValue {
     let mut map = BTreeMap::new();
     map.insert("model".into(), JsonValue::String(fit.model.as_str().into()));
     map.insert(
         "frontier".into(),
         JsonValue::String(fit.frontier.as_str().into()),
     );
+    map.insert("vce".into(), JsonValue::String(fit.vce.as_str().into()));
     map.insert("n_obs".into(), JsonValue::Number(fit.n_obs as f64));
     map.insert("n_panels".into(), JsonValue::Number(fit.n_panels as f64));
+    map.insert(
+        "n_dropped_missing".into(),
+        JsonValue::Number(n_dropped_missing as f64),
+    );
+    map.insert(
+        "n_singletons_dropped".into(),
+        JsonValue::Number(fit.n_singletons_dropped as f64),
+    );
     map.insert("beta".into(), f64_vec_to_json(&fit.beta));
     map.insert("beta_se".into(), f64_vec_to_json(&fit.beta_se));
     map.insert("sigma_u".into(), JsonValue::Number(fit.sigma_u));
@@ -567,6 +552,9 @@ fn panel_fit_to_json(fit: &PanelFit) -> JsonValue {
         JsonValue::Number(fit.lr_stat_vs_ols),
     );
     map.insert("lr_p_value".into(), JsonValue::Number(fit.lr_p_value));
+    map.insert("wald_chi2".into(), JsonValue::Number(fit.wald_chi2));
+    map.insert("wald_df".into(), JsonValue::Number(fit.wald_df as f64));
+    map.insert("wald_p_value".into(), JsonValue::Number(fit.wald_p_value));
     map.insert("aic".into(), JsonValue::Number(fit.aic));
     map.insert("bic".into(), JsonValue::Number(fit.bic));
 
@@ -584,30 +572,10 @@ fn panel_fit_to_json(fit: &PanelFit) -> JsonValue {
     map.insert("skewness".into(), JsonValue::Object(sk));
 
     map.insert("theta".into(), f64_vec_to_json(&fit.theta));
-
-    let mut es = BTreeMap::new();
-    es.insert(
-        "mean_bc88_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.mean_bc88_eff),
+    map.insert(
+        "efficiency_summary".into(),
+        eff_summary_to_json(&fit.efficiency_summary),
     );
-    es.insert(
-        "min_bc88_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.min_bc88_eff),
-    );
-    es.insert(
-        "max_bc88_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.max_bc88_eff),
-    );
-    es.insert(
-        "mean_jlms_u".into(),
-        JsonValue::Number(fit.efficiency_summary.mean_jlms_u),
-    );
-    es.insert(
-        "mean_jlms_eff".into(),
-        JsonValue::Number(fit.efficiency_summary.mean_jlms_eff),
-    );
-    map.insert("efficiency_summary".into(), JsonValue::Object(es));
-
     map.insert("efficiency".into(), eff_vec_to_json(&fit.efficiency));
     map.insert(
         "persistent_efficiency".into(),
@@ -640,20 +608,54 @@ fn write_output(json: &JsonValue, out_path: Option<String>) -> Result<(), SfErro
 
 fn cmd_cross_section(args: &[String]) -> Result<(), SfError> {
     let out_path = find_flag(args, "--out");
+    let mut n_dropped_missing = 0usize;
     let spec = if let Some(in_path) = find_flag(args, "--input") {
         let raw = fs::read_to_string(&in_path)
             .map_err(|e| SfError::ParseError(format!("failed to read '{in_path}': {e}")))?;
         let root = JsonValue::parse(&raw)?;
         parse_cs_spec_from_json(&root)?
     } else if let Some(csv_path) = find_flag(args, "--csv") {
-        let tbl = load_csv(&csv_path)?;
+        let tbl = CsvTable::from_path(&csv_path)?;
         let y_col = find_flag(args, "--y")
             .ok_or_else(|| SfError::InvalidInput("--csv requires --y <col>".into()))?;
         let x_arg = find_flag(args, "--x")
             .ok_or_else(|| SfError::InvalidInput("--csv requires --x <c1,c2,...>".into()))?;
-        let x_cols: Vec<String> = x_arg.split(',').map(|s| s.trim().to_string()).collect();
-        let y = csv_col(&tbl, &y_col)?.to_vec();
-        let x = csv_matrix(&tbl, &x_cols, true)?;
+        let x_cols = split_cols(&x_arg);
+        let zmu_cols = find_flag(args, "--z-mu")
+            .map(|s| split_cols(&s))
+            .unwrap_or_default();
+        let zu_cols = find_flag(args, "--z-u")
+            .map(|s| split_cols(&s))
+            .unwrap_or_default();
+        let wv_cols = find_flag(args, "--w-v")
+            .map(|s| split_cols(&s))
+            .unwrap_or_default();
+
+        let mut all_cols =
+            Vec::with_capacity(1 + x_cols.len() + zmu_cols.len() + zu_cols.len() + wv_cols.len());
+        all_cols.push(y_col);
+        all_cols.extend(x_cols.iter().cloned());
+        all_cols.extend(zmu_cols.iter().cloned());
+        all_cols.extend(zu_cols.iter().cloned());
+        all_cols.extend(wv_cols.iter().cloned());
+
+        let policy = if has_flag(args, "--drop-missing") {
+            CsvMissingPolicy::DropRow
+        } else {
+            CsvMissingPolicy::Error
+        };
+        let ext = tbl.extract_numeric(&all_cols, policy)?;
+        n_dropped_missing = ext.n_dropped_missing;
+
+        let mut off = 1usize;
+        let y = ext.columns[0].clone();
+        let x_slices: Vec<&[f64]> = ext.columns[off..off + x_cols.len()]
+            .iter()
+            .map(|v| v.as_slice())
+            .collect();
+        off += x_cols.len();
+        let x = matrix_from_columns(&x_slices, true)?;
+
         let frontier = match find_flag(args, "--frontier") {
             Some(s) => parse_frontier(&s)?,
             None => FrontierType::Production,
@@ -663,24 +665,45 @@ fn cmd_cross_section(args: &[String]) -> Result<(), SfError> {
             None => CrossSectionDist::HalfNormal,
         };
         let mut spec = CrossSectionSpec::new(y, x, frontier, dist);
-        if let Some(zmu_arg) = find_flag(args, "--z-mu") {
-            let cols: Vec<String> = zmu_arg.split(',').map(|s| s.trim().to_string()).collect();
-            spec.z_mu = Some(csv_matrix(&tbl, &cols, true)?);
+        if !zmu_cols.is_empty() {
+            let sl: Vec<&[f64]> = ext.columns[off..off + zmu_cols.len()]
+                .iter()
+                .map(|v| v.as_slice())
+                .collect();
+            off += zmu_cols.len();
+            spec.z_mu = Some(matrix_from_columns(&sl, true)?);
             let mut names = vec!["_cons".to_string()];
-            names.extend(cols);
+            names.extend(zmu_cols);
             spec.z_mu_names = Some(names);
         }
-        if let Some(zu_arg) = find_flag(args, "--z-u") {
-            let cols: Vec<String> = zu_arg.split(',').map(|s| s.trim().to_string()).collect();
-            spec.z_u = Some(csv_matrix(&tbl, &cols, true)?);
+        if !zu_cols.is_empty() {
+            let sl: Vec<&[f64]> = ext.columns[off..off + zu_cols.len()]
+                .iter()
+                .map(|v| v.as_slice())
+                .collect();
+            off += zu_cols.len();
+            spec.z_u = Some(matrix_from_columns(&sl, true)?);
             let mut names = vec!["_cons".to_string()];
-            names.extend(cols);
+            names.extend(zu_cols);
             spec.z_u_names = Some(names);
         }
-        if let Some(wv_arg) = find_flag(args, "--w-v") {
-            let cols: Vec<String> = wv_arg.split(',').map(|s| s.trim().to_string()).collect();
-            spec.w_v = Some(csv_matrix(&tbl, &cols, true)?);
+        if !wv_cols.is_empty() {
+            let sl: Vec<&[f64]> = ext.columns[off..off + wv_cols.len()]
+                .iter()
+                .map(|v| v.as_slice())
+                .collect();
+            spec.w_v = Some(matrix_from_columns(&sl, true)?);
         }
+        if let Some(v) = find_flag(args, "--vce") {
+            spec.vce = parse_vce(&v)?;
+        }
+        if let Some(cl_col) = find_flag(args, "--cluster") {
+            spec.clusters = Some(tbl.extract_ids(&cl_col, &ext.kept_rows)?);
+            if find_flag(args, "--vce").is_none() {
+                spec.vce = VceType::Cluster;
+            }
+        }
+        spec.drop_collinear = has_flag(args, "--drop-collinear");
         spec
     } else {
         return Err(SfError::InvalidInput(
@@ -689,18 +712,19 @@ fn cmd_cross_section(args: &[String]) -> Result<(), SfError> {
     };
 
     let fit = fit_cross_section(&spec)?;
-    write_output(&cs_fit_to_json(&fit), out_path)
+    write_output(&cs_fit_to_json(&fit, n_dropped_missing), out_path)
 }
 
 fn cmd_panel(args: &[String]) -> Result<(), SfError> {
     let out_path = find_flag(args, "--out");
+    let mut n_dropped_missing = 0usize;
     let spec = if let Some(in_path) = find_flag(args, "--input") {
         let raw = fs::read_to_string(&in_path)
             .map_err(|e| SfError::ParseError(format!("failed to read '{in_path}': {e}")))?;
         let root = JsonValue::parse(&raw)?;
         parse_panel_spec_from_json(&root)?
     } else if let Some(csv_path) = find_flag(args, "--csv") {
-        let tbl = load_csv(&csv_path)?;
+        let tbl = CsvTable::from_path(&csv_path)?;
         let id_col = find_flag(args, "--id")
             .ok_or_else(|| SfError::InvalidInput("--csv requires --id <col>".into()))?;
         let time_col = find_flag(args, "--time")
@@ -709,19 +733,24 @@ fn cmd_panel(args: &[String]) -> Result<(), SfError> {
             .ok_or_else(|| SfError::InvalidInput("--csv requires --y <col>".into()))?;
         let x_arg = find_flag(args, "--x")
             .ok_or_else(|| SfError::InvalidInput("--csv requires --x <c1,c2,...>".into()))?;
-        let x_cols: Vec<String> = x_arg.split(',').map(|s| s.trim().to_string()).collect();
-        let id_vals = csv_col(&tbl, &id_col)?;
-        let mut ids = Vec::with_capacity(id_vals.len());
-        for (row_idx, &v) in id_vals.iter().enumerate() {
-            if !v.is_finite() || v < 0.0 || (v - v.round()).abs() > 1e-9 {
-                return Err(SfError::InvalidInput(format!(
-                    "invalid panel id '{v}' at row {row_idx}; expected non-negative integer"
-                )));
-            }
-            ids.push(v.round() as usize);
-        }
-        let time = csv_col(&tbl, &time_col)?.to_vec();
-        let y = csv_col(&tbl, &y_col)?.to_vec();
+        let x_cols = split_cols(&x_arg);
+
+        let mut all_cols = Vec::with_capacity(2 + x_cols.len());
+        all_cols.push(time_col);
+        all_cols.push(y_col);
+        all_cols.extend(x_cols.iter().cloned());
+
+        let policy = if has_flag(args, "--drop-missing") {
+            CsvMissingPolicy::DropRow
+        } else {
+            CsvMissingPolicy::Error
+        };
+        let ext = tbl.extract_numeric(&all_cols, policy)?;
+        n_dropped_missing = ext.n_dropped_missing;
+
+        let ids = tbl.extract_ids(&id_col, &ext.kept_rows)?;
+        let time = ext.columns[0].clone();
+        let y = ext.columns[1].clone();
         let model = match find_flag(args, "--model") {
             Some(s) => parse_panel_model(&s)?,
             None => PanelModel::TfeChenSchmidtWang2014,
@@ -730,7 +759,8 @@ fn cmd_panel(args: &[String]) -> Result<(), SfError> {
             model,
             PanelModel::TfeChenSchmidtWang2014 | PanelModel::TfeDummy
         );
-        let x = csv_matrix(&tbl, &x_cols, add_const)?;
+        let x_slices: Vec<&[f64]> = ext.columns[2..].iter().map(|v| v.as_slice()).collect();
+        let x = matrix_from_columns(&x_slices, add_const)?;
         let frontier = match find_flag(args, "--frontier") {
             Some(s) => parse_frontier(&s)?,
             None => FrontierType::Production,
@@ -741,6 +771,10 @@ fn cmd_panel(args: &[String]) -> Result<(), SfError> {
                 .parse::<usize>()
                 .map_err(|_| SfError::InvalidInput("invalid --n-draws".into()))?;
         }
+        if let Some(v) = find_flag(args, "--vce") {
+            spec.vce = parse_vce(&v)?;
+        }
+        spec.drop_singletons = has_flag(args, "--drop-singletons");
         spec
     } else {
         return Err(SfError::InvalidInput(
@@ -749,7 +783,7 @@ fn cmd_panel(args: &[String]) -> Result<(), SfError> {
     };
 
     let fit = fit_panel(&spec)?;
-    write_output(&panel_fit_to_json(&fit), out_path)
+    write_output(&panel_fit_to_json(&fit, n_dropped_missing), out_path)
 }
 
 fn cmd_eval_ll(args: &[String]) -> Result<(), SfError> {
@@ -774,4 +808,172 @@ fn cmd_eval_ll(args: &[String]) -> Result<(), SfError> {
     map.insert("log_lik".into(), JsonValue::Number(ll));
     map.insert("grad".into(), f64_vec_to_json(&grad));
     write_output(&JsonValue::Object(map), None)
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), SfError> {
+    let in_path = find_flag(args, "--input")
+        .ok_or_else(|| SfError::InvalidInput("bench requires --input <request.json>".into()))?;
+    let out_path = find_flag(args, "--out");
+    let runs = find_flag(args, "--runs")
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| SfError::InvalidInput("invalid --runs".into()))
+        })
+        .transpose()?
+        .unwrap_or(9)
+        .max(1);
+    let warmup = find_flag(args, "--warmup")
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| SfError::InvalidInput("invalid --warmup".into()))
+        })
+        .transpose()?
+        .unwrap_or(1);
+    let eval_only = find_flag(args, "--eval-only")
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| SfError::InvalidInput("invalid --eval-only".into()))
+        })
+        .transpose()?
+        .unwrap_or(0);
+
+    let raw = fs::read_to_string(&in_path)
+        .map_err(|e| SfError::ParseError(format!("failed to read '{in_path}': {e}")))?;
+    let root = JsonValue::parse(&raw)?;
+
+    if eval_only > 0 {
+        let theta = parse_f64_vec(
+            root.get("theta").ok_or_else(|| {
+                SfError::InvalidInput("bench --eval-only requires 'theta'".into())
+            })?,
+            "theta",
+        )?;
+        let mut times_ms = Vec::with_capacity(runs);
+        let mut last_ll = 0.0;
+        let mut last_grad = Vec::new();
+        if root.get("ids").is_some() {
+            let spec = parse_panel_spec_from_json(&root)?;
+            let evaluator = PanelEvaluator::new(&spec)?;
+            for _ in 0..warmup {
+                let _ = evaluator.eval_ll_grad(&theta)?;
+            }
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                for _ in 0..eval_only {
+                    let (ll, g) = evaluator.eval_ll_grad(&theta)?;
+                    last_ll = ll;
+                    last_grad = g;
+                }
+                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0 / (eval_only as f64));
+            }
+        } else {
+            let spec = parse_cs_spec_from_json(&root)?;
+            let evaluator = CrossSectionEvaluator::new(&spec)?;
+            for _ in 0..warmup {
+                let _ = evaluator.eval_ll_grad(&theta)?;
+            }
+            for _ in 0..runs {
+                let t0 = Instant::now();
+                for _ in 0..eval_only {
+                    let (ll, g) = evaluator.eval_ll_grad(&theta)?;
+                    last_ll = ll;
+                    last_grad = g;
+                }
+                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0 / (eval_only as f64));
+            }
+        }
+        let mut sorted = times_ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median_ms = if sorted.len() % 2 == 1 {
+            sorted[sorted.len() / 2]
+        } else {
+            0.5 * (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2])
+        };
+        let mut map = BTreeMap::new();
+        map.insert("runs".into(), JsonValue::Number(runs as f64));
+        map.insert("eval_only_reps".into(), JsonValue::Number(eval_only as f64));
+        map.insert("median_ms".into(), JsonValue::Number(median_ms));
+        map.insert("min_ms".into(), JsonValue::Number(sorted[0]));
+        map.insert("max_ms".into(), JsonValue::Number(sorted[sorted.len() - 1]));
+        map.insert("log_lik".into(), JsonValue::Number(last_ll));
+        map.insert("grad".into(), f64_vec_to_json(&last_grad));
+        return write_output(&JsonValue::Object(map), out_path);
+    }
+
+    let mut times_ms = Vec::with_capacity(runs);
+    let (log_lik, theta, se, converged, n_obs, summary) = if root.get("ids").is_some() {
+        let spec = parse_panel_spec_from_json(&root)?;
+        for _ in 0..warmup {
+            let _ = fit_panel(&spec)?;
+        }
+        let mut last_fit = None;
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let fit = fit_panel(&spec)?;
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_fit = Some(fit);
+        }
+        let fit = last_fit.ok_or_else(|| SfError::NumericalError("no benchmark runs".into()))?;
+        let mut se_vec = Vec::with_capacity(fit.theta.len());
+        for i in 0..fit.theta.len() {
+            se_vec.push(fit.vcov.get(i, i).max(0.0).sqrt());
+        }
+        (
+            fit.log_lik,
+            fit.theta,
+            se_vec,
+            fit.converged,
+            fit.n_obs,
+            eff_summary_to_json(&fit.efficiency_summary),
+        )
+    } else {
+        let spec = parse_cs_spec_from_json(&root)?;
+        for _ in 0..warmup {
+            let _ = fit_cross_section(&spec)?;
+        }
+        let mut last_fit = None;
+        for _ in 0..runs {
+            let t0 = Instant::now();
+            let fit = fit_cross_section(&spec)?;
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_fit = Some(fit);
+        }
+        let fit = last_fit.ok_or_else(|| SfError::NumericalError("no benchmark runs".into()))?;
+        let mut se_vec = Vec::with_capacity(fit.theta.len());
+        for i in 0..fit.theta.len() {
+            se_vec.push(fit.vcov.get(i, i).max(0.0).sqrt());
+        }
+        (
+            fit.log_lik,
+            fit.theta,
+            se_vec,
+            fit.converged,
+            fit.n_obs,
+            eff_summary_to_json(&fit.efficiency_summary),
+        )
+    };
+
+    let mut sorted = times_ms.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median_ms = if sorted.len() % 2 == 1 {
+        sorted[sorted.len() / 2]
+    } else {
+        0.5 * (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2])
+    };
+    let min_ms = sorted[0];
+    let max_ms = sorted[sorted.len() - 1];
+
+    let mut map = BTreeMap::new();
+    map.insert("runs".into(), JsonValue::Number(runs as f64));
+    map.insert("n_obs".into(), JsonValue::Number(n_obs as f64));
+    map.insert("median_ms".into(), JsonValue::Number(median_ms));
+    map.insert("min_ms".into(), JsonValue::Number(min_ms));
+    map.insert("max_ms".into(), JsonValue::Number(max_ms));
+    map.insert("times_ms".into(), f64_vec_to_json(&times_ms));
+    map.insert("log_lik".into(), JsonValue::Number(log_lik));
+    map.insert("theta".into(), f64_vec_to_json(&theta));
+    map.insert("se".into(), f64_vec_to_json(&se));
+    map.insert("converged".into(), JsonValue::Bool(converged));
+    map.insert("efficiency_summary".into(), summary);
+    write_output(&JsonValue::Object(map), out_path)
 }

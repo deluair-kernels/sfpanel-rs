@@ -5,15 +5,16 @@ use std::thread;
 use crate::cross_section::{fit_cross_section, CrossSectionDist, CrossSectionSpec, FrontierType};
 use crate::dist::{
     chi2_sf, gauss_hermite, halton_normal_draws, halton_uniform_draws, inv_mills,
-    inv_mills_with_derivs, inv_norm_cdf, log_norm_cdf, mixed_chi2_p_value, norm_cdf,
-    ols_skewness_diagnostics, SkewnessDiagnostics,
+    inv_mills_with_derivs, inv_norm_cdf, log_norm_cdf, log_phi_and_mills, mixed_chi2_p_value,
+    norm_cdf, ols_skewness_diagnostics, SkewnessDiagnostics,
 };
 use crate::efficiency::{
-    score_from_cond_trunc_norm, summarize_scores, EfficiencyScore, EfficiencySummary,
+    jlms_and_bc88_only, score_from_cond_trunc_norm, summarize_scores, EfficiencyScore,
+    EfficiencySummary,
 };
 use crate::error::SfError;
-use crate::linalg::{multi_ols_fit, ols_fit, DenseMatrix};
-use crate::optim::{hessian_covariance, multi_start_maximize, OptimOptions};
+use crate::linalg::{multi_ols_fit, ols_fit, wald_joint_slopes, DenseMatrix};
+use crate::optim::{apply_vce, hessian_covariance, multi_start_maximize, OptimOptions, VceType};
 
 /// Panel Stochastic Frontier estimator family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +23,12 @@ pub enum PanelModel {
     PittLeeHalfNormal,
     /// Pitt & Lee (1981) time-invariant random-effects Truncated-Normal SFA.
     PittLeeTruncNormal,
-    /// Battese & Coelli (1992) time-varying decay SFA (`u_{it} = exp(-eta * (t - T_i)) * u_i`).
+    /// Battese & Coelli (1992) time-varying decay SFA with truncated-normal mean `mu`
+    /// (`u_{it} = exp(-eta * (t - T_i)) * u_i`, `u_i ~ N+(mu, sigma_u^2)`).
     BatteseCoelli92,
+    /// Battese & Coelli (1992) time-varying decay SFA with half-normal `u_i ~ N+(0, sigma_u^2)`
+    /// (restricted `mu = 0`, avoiding the `(mu -> inf, eta -> 0)` trend ridge).
+    BatteseCoelli92HalfNormal,
     /// Greene (2005) True Fixed Effects estimated via Chen-Schmidt-Wang (2014)
     /// incidental-parameter-free exact within-transformed closed-skew-normal (CSN) MLE.
     TfeChenSchmidtWang2014,
@@ -44,6 +49,7 @@ impl PanelModel {
             Self::PittLeeHalfNormal => "pitt_lee_hn",
             Self::PittLeeTruncNormal => "pitt_lee_tn",
             Self::BatteseCoelli92 => "battese_coelli_92",
+            Self::BatteseCoelli92HalfNormal => "battese_coelli_92_hn",
             Self::TfeChenSchmidtWang2014 => "tfe_csw2014",
             Self::TfeDummy => "tfe_dummy",
             Self::TreHalton => "tre_halton",
@@ -94,6 +100,10 @@ pub struct PanelSpec {
     pub z_u: Option<DenseMatrix>,
     /// Optional noise log-variance matrix `W_v` (`N_obs x P_v`) for KK17.
     pub w_v: Option<DenseMatrix>,
+    /// Variance-covariance estimator (`Oim`, `Opg`, `Robust`, or `Cluster` at panel level).
+    pub vce: VceType,
+    /// If `true`, drop singleton panels (`T_i < 2`) for TFE/KLH instead of returning an error.
+    pub drop_singletons: bool,
     /// Optimizer configuration.
     pub optim: OptimOptions,
 }
@@ -123,6 +133,8 @@ impl PanelSpec {
             z_iv: None,
             z_u: None,
             w_v: None,
+            vce: VceType::Oim,
+            drop_singletons: false,
             optim: OptimOptions::default(),
         }
     }
@@ -201,6 +213,16 @@ pub struct PanelFit {
     pub iterations: usize,
     /// Whether Hessian covariance required eigenvalue floor clamping.
     pub hessian_repaired: bool,
+    /// Variance-covariance estimator used for standard errors and Wald test.
+    pub vce: VceType,
+    /// Joint Wald chi-squared statistic testing all non-intercept frontier slopes equal zero.
+    pub wald_chi2: f64,
+    /// Degrees of freedom for `wald_chi2`.
+    pub wald_df: usize,
+    /// P-value for `wald_chi2`.
+    pub wald_p_value: f64,
+    /// Number of singleton (`T_i < 2`) panels dropped when `drop_singletons` is enabled.
+    pub n_singletons_dropped: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -224,6 +246,10 @@ struct PreparedPanel {
     groups: Vec<PanelGroup>,
     y_all: Vec<f64>,
     x_all: DenseMatrix,
+    ids_all: Vec<usize>,
+    time_all: Vec<f64>,
+    n_singletons_dropped: usize,
+    max_t: usize,
 }
 
 fn prepare_panel(spec: &PanelSpec, require_t_ge_2: bool) -> Result<PreparedPanel, SfError> {
@@ -266,13 +292,27 @@ fn prepare_panel(spec: &PanelSpec, require_t_ge_2: bool) -> Result<PreparedPanel
     }
 
     let mut groups = Vec::with_capacity(by_id.len());
+    let mut n_singletons_dropped = 0usize;
+    let mut kept_obs_mask = vec![false; n_obs];
+    let mut max_t = 0usize;
+
     for (id, mut obs_indices) in by_id {
         obs_indices.sort_by(|&a, &b| spec.time[a].total_cmp(&spec.time[b]));
         let t_len = obs_indices.len();
         if require_t_ge_2 && t_len < 2 {
+            if spec.drop_singletons {
+                n_singletons_dropped += 1;
+                continue;
+            }
             return Err(SfError::InvalidInput(format!(
                 "panel {id} has only {t_len} observation(s); fixed-effects SFA requires T_i >= 2"
             )));
+        }
+        if t_len > max_t {
+            max_t = t_len;
+        }
+        for &obs_i in &obs_indices {
+            kept_obs_mask[obs_i] = true;
         }
         let mut y_g = Vec::with_capacity(t_len);
         let mut t_g = Vec::with_capacity(t_len);
@@ -318,60 +358,91 @@ fn prepare_panel(spec: &PanelSpec, require_t_ge_2: bool) -> Result<PreparedPanel
         });
     }
 
+    if groups.is_empty() {
+        return Err(SfError::InvalidInput(
+            "no valid panels remain after filtering singletons".to_string(),
+        ));
+    }
+
+    let (n_obs_kept, y_all, x_all, ids_all, time_all) = if n_singletons_dropped == 0 {
+        (
+            n_obs,
+            spec.y.clone(),
+            spec.x.clone(),
+            spec.ids.clone(),
+            spec.time.clone(),
+        )
+    } else {
+        let mut old_to_new = vec![0usize; n_obs];
+        let mut new_y = Vec::with_capacity(n_obs);
+        let mut new_ids = Vec::with_capacity(n_obs);
+        let mut new_time = Vec::with_capacity(n_obs);
+        let mut kept_rows = Vec::with_capacity(n_obs);
+        for i in 0..n_obs {
+            if kept_obs_mask[i] {
+                old_to_new[i] = new_y.len();
+                new_y.push(spec.y[i]);
+                new_ids.push(spec.ids[i]);
+                new_time.push(spec.time[i]);
+                kept_rows.push(i);
+            }
+        }
+        let n_k = new_y.len();
+        let mut new_x = DenseMatrix::zeros(n_k, k_x);
+        for (r_new, &r_old) in kept_rows.iter().enumerate() {
+            new_x.row_mut(r_new).copy_from_slice(spec.x.row(r_old));
+        }
+        for g in &mut groups {
+            for idx in &mut g.obs_indices {
+                *idx = old_to_new[*idx];
+            }
+        }
+        (n_k, new_y, new_x, new_ids, new_time)
+    };
+
     Ok(PreparedPanel {
-        n_obs,
+        n_obs: n_obs_kept,
         n_panels: groups.len(),
         k_x,
         s: spec.frontier.sign(),
         groups,
-        y_all: spec.y.clone(),
-        x_all: spec.x.clone(),
+        y_all,
+        x_all,
+        ids_all,
+        time_all,
+        n_singletons_dropped,
+        max_t,
     })
 }
 
-fn parallel_panel_sum<F>(
+/// Chunk-level parallel reduction over panels `0..n_panels`.
+/// Each worker thread allocates its gradient accumulator and scratch workspace ONCE per call,
+/// eliminating per-panel heap allocations.
+fn parallel_panel_chunk<F>(
     n_panels: usize,
     d: usize,
     cost_per_panel: usize,
-    eval_panel: F,
+    eval_chunk: F,
 ) -> Result<(f64, Vec<f64>), SfError>
 where
-    F: Fn(usize) -> Result<(f64, Vec<f64>), SfError> + Sync,
+    F: Fn(usize, usize) -> Result<(f64, Vec<f64>), SfError> + Sync,
 {
-    if n_panels.saturating_mul(cost_per_panel) < 2000 || n_panels < 8 {
-        let mut ll = 0.0;
-        let mut g = vec![0.0; d];
-        for i in 0..n_panels {
-            let (li, gi) = eval_panel(i)?;
-            ll += li;
-            for j in 0..d {
-                g[j] += gi[j];
-            }
-        }
-        return Ok((ll, g));
+    if n_panels.saturating_mul(cost_per_panel) < 20_000 || n_panels < 16 {
+        return eval_chunk(0, n_panels);
     }
 
     let workers = thread::available_parallelism()
         .map(|v| v.get())
         .unwrap_or(1)
         .min(8)
-        .min(n_panels)
+        .min(n_panels / 8)
         .max(1);
     if workers <= 1 {
-        let mut ll = 0.0;
-        let mut g = vec![0.0; d];
-        for i in 0..n_panels {
-            let (li, gi) = eval_panel(i)?;
-            ll += li;
-            for j in 0..d {
-                g[j] += gi[j];
-            }
-        }
-        return Ok((ll, g));
+        return eval_chunk(0, n_panels);
     }
 
     let chunk = n_panels.div_ceil(workers);
-    let eval_ref = &eval_panel;
+    let eval_ref = &eval_chunk;
     let mut parts: Vec<Result<(f64, Vec<f64>), SfError>> = Vec::with_capacity(workers);
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
@@ -381,18 +452,7 @@ where
             if start >= end {
                 continue;
             }
-            handles.push(scope.spawn(move || {
-                let mut ll = 0.0;
-                let mut g = vec![0.0; d];
-                for i in start..end {
-                    let (li, gi) = eval_ref(i)?;
-                    ll += li;
-                    for j in 0..d {
-                        g[j] += gi[j];
-                    }
-                }
-                Ok((ll, g))
-            }));
+            handles.push(scope.spawn(move || eval_ref(start, end)));
         }
         for h in handles {
             match h.join() {
@@ -418,11 +478,13 @@ where
 
 /// Evaluates panel log-likelihood and analytical gradient for Pitt-Lee (1981) or Battese-Coelli (1992).
 /// `theta = [beta (k_x), tau_u, tau_v, (mu if trunc), (eta if bc92)]`.
-fn eval_bc92_pitt_lee_ll_grad(
+/// Optionally records per-panel score rows into `panel_scores` (`n_panels x d`) for OPG/Robust/Cluster VCE.
+fn eval_bc92_pitt_lee_ll_grad_scores(
     prep: &PreparedPanel,
     theta: &[f64],
     has_mu: bool,
     has_eta: bool,
+    mut panel_scores: Option<&mut DenseMatrix>,
 ) -> Result<(f64, Vec<f64>), SfError> {
     let k_x = prep.k_x;
     let d = k_x + 2 + usize::from(has_mu) + usize::from(has_eta);
@@ -451,26 +513,35 @@ fn eval_bc92_pitt_lee_ll_grad(
 
     let su2 = tau_u.exp();
     let sv2 = tau_v.exp();
+    let inv_sv2 = 1.0 / sv2;
     let su = su2.sqrt();
     let sv = sv2.sqrt();
-    let b = mu / su;
-    let (lam_b, _, _) = inv_mills_with_derivs(b);
-    let log_phi_b = if has_mu { log_norm_cdf(b) } else { -LN_2 };
+    let inv_su = 1.0 / su;
+    let inv_su2 = 1.0 / su2;
+    let b = mu * inv_su;
+    let (log_phi_b, lam_b) = if has_mu {
+        log_phi_and_mills(b)
+    } else {
+        (-LN_2, 0.0)
+    };
     let ln_2pi = (2.0 * PI).ln();
     let s = prep.s;
+    let mu2_over_su2 = (mu * mu) * inv_su2;
+    let half_lam_b_b = if has_mu { 0.5 * lam_b * b } else { 0.0 };
+    let eta_idx = k_x + 2 + usize::from(has_mu);
 
-    parallel_panel_sum(prep.n_panels, d, 20, |i| {
+    let eval_one_panel = |i: usize,
+                          e_buf: &mut [f64],
+                          eta_buf: &mut [f64],
+                          g_out: &mut [f64]|
+     -> Result<f64, SfError> {
         let g = &prep.groups[i];
         let t_len = g.y.len();
-        let mut grad = vec![0.0; d];
-
         let mut s_ee = 0.0;
         let mut s_eta_e = 0.0;
         let mut s_eta2 = 0.0;
         let mut d_s_eta_e = 0.0;
         let mut d_s_eta2 = 0.0;
-        let mut e_vec = Vec::with_capacity(t_len);
-        let mut eta_vec = Vec::with_capacity(t_len);
 
         for r in 0..t_len {
             let x_row = g.x.row(r);
@@ -480,8 +551,11 @@ fn eval_bc92_pitt_lee_ll_grad(
             }
             let e = g.y[r] - xb;
             let dt = -(g.time[r] - g.t_max);
-            let arg = (eta * dt).clamp(-30.0, 30.0);
-            let eta_it = if has_eta { arg.exp() } else { 1.0 };
+            let eta_it = if has_eta {
+                (eta * dt).clamp(-30.0, 30.0).exp()
+            } else {
+                1.0
+            };
 
             s_ee += e * e;
             s_eta_e += eta_it * e;
@@ -490,60 +564,100 @@ fn eval_bc92_pitt_lee_ll_grad(
                 d_s_eta_e += dt * eta_it * e;
                 d_s_eta2 += 2.0 * dt * eta_it * eta_it;
             }
-            e_vec.push(e);
-            eta_vec.push(eta_it);
+            e_buf[r] = e;
+            eta_buf[r] = eta_it;
         }
 
         let d_i = sv2 + su2 * s_eta2;
+        let inv_di = 1.0 / d_i;
         let sqrt_d = d_i.sqrt();
-        let a1 = (mu * sv) / (su * sqrt_d);
+        let inv_sqrt_d = 1.0 / sqrt_d;
+        let a1 = (mu * sv) * inv_su * inv_sqrt_d;
         let a2 = (s * su * s_eta_e) / (sv * sqrt_d);
         let a = a1 - a2;
-        let (lam_a, _, _) = inv_mills_with_derivs(a);
+        let (lp_a, lam_a) = log_phi_and_mills(a);
         let kappa_a = a + lam_a;
 
         let li = -0.5 * (t_len as f64) * ln_2pi
             - 0.5 * ((t_len - 1) as f64) * tau_v
             - 0.5 * d_i.ln()
-            - 0.5 * s_ee / sv2
-            - 0.5 * (mu * mu) / su2
+            - 0.5 * s_ee * inv_sv2
+            - 0.5 * mu2_over_su2
             + 0.5 * a * a
-            + log_norm_cdf(a)
+            + lp_a
             - log_phi_b;
 
         if !li.is_finite() {
             return Err(SfError::NumericalError("non-finite panel ll".into()));
         }
 
+        let kappa_c = kappa_a * (s * su) / (sv * sqrt_d);
         for r in 0..t_len {
-            let d_e = -e_vec[r] / sv2 - kappa_a * (s * su * eta_vec[r]) / (sv * sqrt_d);
+            let d_e = -e_buf[r] * inv_sv2 - kappa_c * eta_buf[r];
             let x_row = g.x.row(r);
             for j in 0..k_x {
-                grad[j] -= d_e * x_row[j];
+                g_out[j] -= d_e * x_row[j];
             }
         }
 
-        let da_dtu = -0.5 * a1 * (1.0 + su2 * s_eta2 / d_i) - 0.5 * a2 * (sv2 / d_i);
-        let da_dtv = 0.5 * a1 * (su2 * s_eta2 / d_i) + 0.5 * a2 * (1.0 + sv2 / d_i);
+        let su2_seta2_over_di = (su2 * s_eta2) * inv_di;
+        let sv2_over_di = sv2 * inv_di;
+        let da_dtu = -0.5 * a1 * (1.0 + su2_seta2_over_di) - 0.5 * a2 * sv2_over_di;
+        let da_dtv = 0.5 * a1 * su2_seta2_over_di + 0.5 * a2 * (1.0 + sv2_over_di);
 
-        grad[k_x] = -0.5 * (su2 * s_eta2) / d_i
-            + 0.5 * (mu * mu) / su2
-            + kappa_a * da_dtu
-            + if has_mu { 0.5 * lam_b * b } else { 0.0 };
-        grad[k_x + 1] =
-            -0.5 * ((t_len - 1) as f64) - 0.5 * sv2 / d_i + 0.5 * s_ee / sv2 + kappa_a * da_dtv;
+        g_out[k_x] +=
+            -0.5 * su2_seta2_over_di + 0.5 * mu2_over_su2 + kappa_a * da_dtu + half_lam_b_b;
+        g_out[k_x + 1] += -0.5 * ((t_len - 1) as f64) - 0.5 * sv2_over_di
+            + 0.5 * s_ee * inv_sv2
+            + kappa_a * da_dtv;
 
         if has_mu {
-            grad[k_x + 2] = -mu / su2 + kappa_a * (sv / (su * sqrt_d)) - lam_b / su;
+            g_out[k_x + 2] += -mu * inv_su2 + kappa_a * (sv * inv_su * inv_sqrt_d) - lam_b * inv_su;
         }
         if has_eta {
             let d_di_deta = su2 * d_s_eta2;
-            let da_deta = -(s * su / (sv * sqrt_d)) * d_s_eta_e - 0.5 * a * d_di_deta / d_i;
-            grad[k_x + 2 + usize::from(has_mu)] = -0.5 * d_di_deta / d_i + kappa_a * da_deta;
+            let da_deta = -(s * su / (sv * sqrt_d)) * d_s_eta_e - 0.5 * a * d_di_deta * inv_di;
+            g_out[eta_idx] += -0.5 * d_di_deta * inv_di + kappa_a * da_deta;
         }
+        Ok(li)
+    };
 
-        Ok((li, grad))
+    if let Some(ref mut scores_mat) = panel_scores {
+        let mut total_ll = 0.0;
+        let mut total_g = vec![0.0; d];
+        let mut e_buf = vec![0.0; prep.max_t];
+        let mut eta_buf = vec![0.0; prep.max_t];
+        for i in 0..prep.n_panels {
+            let s_row = scores_mat.row_mut(i);
+            s_row.fill(0.0);
+            let li = eval_one_panel(i, &mut e_buf, &mut eta_buf, s_row)?;
+            total_ll += li;
+            for j in 0..d {
+                total_g[j] += s_row[j];
+            }
+        }
+        return Ok((total_ll, total_g));
+    }
+
+    parallel_panel_chunk(prep.n_panels, d, 25, |start, end| {
+        let mut ll = 0.0;
+        let mut grad = vec![0.0; d];
+        let mut e_buf = vec![0.0; prep.max_t];
+        let mut eta_buf = vec![0.0; prep.max_t];
+        for i in start..end {
+            ll += eval_one_panel(i, &mut e_buf, &mut eta_buf, &mut grad)?;
+        }
+        Ok((ll, grad))
     })
+}
+
+fn eval_bc92_pitt_lee_ll_grad(
+    prep: &PreparedPanel,
+    theta: &[f64],
+    has_mu: bool,
+    has_eta: bool,
+) -> Result<(f64, Vec<f64>), SfError> {
+    eval_bc92_pitt_lee_ll_grad_scores(prep, theta, has_mu, has_eta, None)
 }
 
 fn fit_pitt_lee_or_bc92(spec: &PanelSpec) -> Result<PanelFit, SfError> {
@@ -551,7 +665,10 @@ fn fit_pitt_lee_or_bc92(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         spec.model,
         PanelModel::PittLeeTruncNormal | PanelModel::BatteseCoelli92
     );
-    let has_eta = matches!(spec.model, PanelModel::BatteseCoelli92);
+    let has_eta = matches!(
+        spec.model,
+        PanelModel::BatteseCoelli92 | PanelModel::BatteseCoelli92HalfNormal
+    );
 
     let prep = prepare_panel(spec, false)?;
     let ols = ols_fit(&prep.x_all, &prep.y_all)?;
@@ -595,10 +712,19 @@ fn fit_pitt_lee_or_bc92(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     })?;
 
     let theta = opt.params;
-    let (vcov, se_all, hessian_repaired) = hessian_covariance(&theta, |th| {
+    let (oim_cov, oim_se, oim_repaired) = hessian_covariance(&theta, |th| {
         let (_, g) = eval_bc92_pitt_lee_ll_grad(&prep, th, has_mu, has_eta)?;
         Ok(g.into_iter().map(|v| -v).collect())
     })?;
+    let (vcov, se_all, vce_repaired) = if spec.vce == VceType::Oim {
+        (oim_cov, oim_se, false)
+    } else {
+        let mut scores = DenseMatrix::zeros(prep.n_panels, d);
+        let _ =
+            eval_bc92_pitt_lee_ll_grad_scores(&prep, &theta, has_mu, has_eta, Some(&mut scores))?;
+        apply_vce(&oim_cov, &scores, spec.vce, None)?
+    };
+    let hessian_repaired = oim_repaired || vce_repaired;
 
     let beta = theta[..prep.k_x].to_vec();
     let beta_se = se_all[..prep.k_x].to_vec();
@@ -676,6 +802,8 @@ fn fit_pitt_lee_or_bc92(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     let efficiency_summary = summarize_scores(&efficiency);
     let lr_stat_vs_ols = (2.0 * (opt.log_lik - ols.log_lik)).max(0.0);
     let k_p = theta.len() as f64;
+    let (wald_chi2, wald_df) = wald_joint_slopes(&prep.x_all, &beta, &vcov)?;
+    let wald_p_value = chi2_sf(wald_chi2, wald_df);
 
     Ok(PanelFit {
         model: spec.model,
@@ -713,15 +841,21 @@ fn fit_pitt_lee_or_bc92(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         grad_inf_norm: opt.grad_inf_norm,
         iterations: opt.iterations,
         hessian_repaired,
+        vce: spec.vce,
+        wald_chi2,
+        wald_df,
+        wald_p_value,
+        n_singletons_dropped: prep.n_singletons_dropped,
     })
 }
 
 /// Evaluates Chen-Schmidt-Wang (2014) exact within-transformed CSN log-likelihood & gradient.
-fn eval_csw2014_ll_grad(
+fn eval_csw2014_ll_grad_scores(
     prep: &PreparedPanel,
     theta: &[f64],
     gh_nodes: &[f64],
     gh_weights: &[f64],
+    mut panel_scores: Option<&mut DenseMatrix>,
 ) -> Result<(f64, Vec<f64>), SfError> {
     let k_x = prep.k_x;
     let d = k_x + 2;
@@ -739,24 +873,39 @@ fn eval_csw2014_ll_grad(
     let su2 = tau_u.exp();
     let sv2 = tau_v.exp();
     let s2 = su2 + sv2;
+    let inv_s2 = 1.0 / s2;
+    let inv_s2_sq = inv_s2 * inv_s2;
+    let ln_s2 = s2.ln();
     let sig = s2.sqrt();
     let su = su2.sqrt();
     let sv = sv2.sqrt();
     let lam = su / sv;
+    let s_lam_over_sig = prep.s * lam / sig;
     let ln_2 = LN_2;
     let ln_2pi = (2.0 * PI).ln();
     let ln_pi = PI.ln();
-    let s = prep.s;
     let q_len = gh_nodes.len();
+    let c_a_tu = 0.5 * sv2 * inv_s2;
+    let c_a_tv = -0.5 * (su2 + 2.0 * sv2) * inv_s2;
+    let log_gh_w: Vec<f64> = gh_weights
+        .iter()
+        .zip(gh_nodes.iter())
+        .map(|(&w, &x)| w.ln() + x * x)
+        .collect();
 
-    parallel_panel_sum(prep.n_panels, d, q_len * 6, |i| {
+    let eval_one_panel = |i: usize,
+                          e_tilde: &mut [f64],
+                          a_base: &mut [f64],
+                          log_terms: &mut [f64],
+                          z_vals: &mut [f64],
+                          weights_q: &mut [f64],
+                          g_out: &mut [f64]|
+     -> Result<f64, SfError> {
         let g = &prep.groups[i];
         let t_len = g.y_within.len();
         let inv_sqrt_t = 1.0 / (t_len as f64).sqrt();
         let b = lam * inv_sqrt_t;
 
-        let mut e_tilde = Vec::with_capacity(t_len);
-        let mut a_base = Vec::with_capacity(t_len);
         let mut sum_e2 = 0.0;
         for r in 0..t_len {
             let x_row = g.x_within.row(r);
@@ -766,8 +915,8 @@ fn eval_csw2014_ll_grad(
             }
             let et = g.y_within[r] - xb;
             sum_e2 += et * et;
-            a_base.push(-s * lam * et / sig);
-            e_tilde.push(et);
+            a_base[r] = -s_lam_over_sig * et;
+            e_tilde[r] = et;
         }
 
         // Find unique global mode z* of strictly concave g(z) = -0.5 z^2 + sum_t ln Phi(a_t + b z)
@@ -775,9 +924,8 @@ fn eval_csw2014_ll_grad(
         for _ in 0..10 {
             let mut gp = -z_star;
             let mut gpp = -1.0;
-            for &at in &a_base {
-                let arg = at + b * z_star;
-                let (m, dm, _) = inv_mills_with_derivs(arg);
+            for &at in &a_base[..t_len] {
+                let (m, dm, _) = inv_mills_with_derivs(at + b * z_star);
                 gp += b * m;
                 gpp += b * b * dm;
             }
@@ -788,94 +936,147 @@ fn eval_csw2014_ll_grad(
             }
         }
         let mut h_star = 1.0;
-        for &at in &a_base {
+        for &at in &a_base[..t_len] {
             let (_, dm, _) = inv_mills_with_derivs(at + b * z_star);
             h_star -= b * b * dm;
         }
         let sig_agq = 1.0 / h_star.sqrt();
+        let scale_q = SQRT_2 * sig_agq;
 
-        let mut log_terms = Vec::with_capacity(q_len);
-        let mut z_vals = Vec::with_capacity(q_len);
         let mut max_lt = f64::NEG_INFINITY;
         for q in 0..q_len {
-            let xq = gh_nodes[q];
-            let zq = z_star + SQRT_2 * sig_agq * xq;
+            let zq = z_star + scale_q * gh_nodes[q];
             let mut gz = -0.5 * zq * zq;
-            for &at in &a_base {
+            for &at in &a_base[..t_len] {
                 gz += log_norm_cdf(at + b * zq);
             }
-            let lt = gh_weights[q].ln() + xq * xq + gz;
+            let lt = log_gh_w[q] + gz;
             if lt > max_lt {
                 max_lt = lt;
             }
-            log_terms.push(lt);
-            z_vals.push(zq);
+            log_terms[q] = lt;
+            z_vals[q] = zq;
         }
 
         let mut sum_exp = 0.0;
-        let mut weights_q = Vec::with_capacity(q_len);
-        for &lt in &log_terms {
-            let w = (lt - max_lt).exp();
+        for q in 0..q_len {
+            let w = (log_terms[q] - max_lt).exp();
             sum_exp += w;
-            weights_q.push(w);
+            weights_q[q] = w;
         }
-        for w in &mut weights_q {
-            *w /= sum_exp;
+        let inv_sum = 1.0 / sum_exp;
+        for w in &mut weights_q[..q_len] {
+            *w *= inv_sum;
         }
 
         let log_int = -0.5 * ln_pi - 0.5 * h_star.ln() + max_lt + sum_exp.ln();
         let tf = t_len as f64;
-        let li =
-            tf * ln_2 - 0.5 * (tf - 1.0) * ln_2pi - 0.5 * (tf - 1.0) * s2.ln() - 0.5 * sum_e2 / s2
-                + log_int;
+        let li = tf * ln_2
+            - 0.5 * (tf - 1.0) * ln_2pi
+            - 0.5 * (tf - 1.0) * ln_s2
+            - 0.5 * sum_e2 * inv_s2
+            + log_int;
 
         if !li.is_finite() {
             return Err(SfError::NumericalError("non-finite CSW2014 ll".into()));
         }
 
-        let mut grad = vec![0.0; d];
-        // Gradient wrt beta from -0.5 * sum_e2 / s2
-        for (r, &et) in e_tilde.iter().enumerate() {
-            let d_e_quad = -et / s2;
+        for (r, &et) in e_tilde[..t_len].iter().enumerate() {
+            let coef = et * inv_s2;
             let x_row = g.x_within.row(r);
             for j in 0..k_x {
-                grad[j] -= d_e_quad * x_row[j];
+                g_out[j] += coef * x_row[j];
             }
         }
 
-        // Derivatives wrt tau_u, tau_v from leading terms
-        let mut d_tu = -0.5 * (tf - 1.0) * (su2 / s2) + 0.5 * sum_e2 * su2 / (s2 * s2);
-        let mut d_tv = -0.5 * (tf - 1.0) * (sv2 / s2) + 0.5 * sum_e2 * sv2 / (s2 * s2);
+        let mut d_tu = -0.5 * (tf - 1.0) * (su2 * inv_s2) + 0.5 * sum_e2 * su2 * inv_s2_sq;
+        let mut d_tv = -0.5 * (tf - 1.0) * (sv2 * inv_s2) + 0.5 * sum_e2 * sv2 * inv_s2_sq;
 
-        // Posterior expectation of derivatives of sum_t ln Phi(a_t + b z)
         let db_dtu = 0.5 * b;
         let db_dtv = -0.5 * b;
-        let c_a_tu = 0.5 * sv2 / s2;
-        let c_a_tv = -0.5 * (su2 + 2.0 * sv2) / s2;
 
-        for (q, &wq) in weights_q.iter().enumerate() {
+        for q in 0..q_len {
+            let wq = weights_q[q];
             if wq <= 1e-18 {
                 continue;
             }
             let zq = z_vals[q];
-            for (r, &at) in a_base.iter().enumerate() {
+            for (r, &at) in a_base[..t_len].iter().enumerate() {
                 let mills = inv_mills(at + b * zq);
                 let wm = wq * mills;
-                // d(a_t)/d(beta) = (s * lam / sig) * x_within_r
-                let coef_beta = wm * (s * lam / sig);
+                let coef_beta = wm * s_lam_over_sig;
                 let x_row = g.x_within.row(r);
                 for j in 0..k_x {
-                    grad[j] += coef_beta * x_row[j];
+                    g_out[j] += coef_beta * x_row[j];
                 }
                 d_tu += wm * (at * c_a_tu + db_dtu * zq);
                 d_tv += wm * (at * c_a_tv + db_dtv * zq);
             }
         }
 
-        grad[k_x] = d_tu;
-        grad[k_x + 1] = d_tv;
-        Ok((li, grad))
+        g_out[k_x] += d_tu;
+        g_out[k_x + 1] += d_tv;
+        Ok(li)
+    };
+
+    if let Some(ref mut scores_mat) = panel_scores {
+        let mut total_ll = 0.0;
+        let mut total_g = vec![0.0; d];
+        let mut e_tilde = vec![0.0; prep.max_t];
+        let mut a_base = vec![0.0; prep.max_t];
+        let mut log_terms = vec![0.0; q_len];
+        let mut z_vals = vec![0.0; q_len];
+        let mut weights_q = vec![0.0; q_len];
+        for i in 0..prep.n_panels {
+            let s_row = scores_mat.row_mut(i);
+            s_row.fill(0.0);
+            let li = eval_one_panel(
+                i,
+                &mut e_tilde,
+                &mut a_base,
+                &mut log_terms,
+                &mut z_vals,
+                &mut weights_q,
+                s_row,
+            )?;
+            total_ll += li;
+            for j in 0..d {
+                total_g[j] += s_row[j];
+            }
+        }
+        return Ok((total_ll, total_g));
+    }
+
+    parallel_panel_chunk(prep.n_panels, d, q_len * 8, |start, end| {
+        let mut ll = 0.0;
+        let mut grad = vec![0.0; d];
+        let mut e_tilde = vec![0.0; prep.max_t];
+        let mut a_base = vec![0.0; prep.max_t];
+        let mut log_terms = vec![0.0; q_len];
+        let mut z_vals = vec![0.0; q_len];
+        let mut weights_q = vec![0.0; q_len];
+        for i in start..end {
+            ll += eval_one_panel(
+                i,
+                &mut e_tilde,
+                &mut a_base,
+                &mut log_terms,
+                &mut z_vals,
+                &mut weights_q,
+                &mut grad,
+            )?;
+        }
+        Ok((ll, grad))
     })
+}
+
+fn eval_csw2014_ll_grad(
+    prep: &PreparedPanel,
+    theta: &[f64],
+    gh_nodes: &[f64],
+    gh_weights: &[f64],
+) -> Result<(f64, Vec<f64>), SfError> {
+    eval_csw2014_ll_grad_scores(prep, theta, gh_nodes, gh_weights, None)
 }
 
 fn fit_tfe_csw2014(spec: &PanelSpec) -> Result<PanelFit, SfError> {
@@ -926,10 +1127,19 @@ fn fit_tfe_csw2014(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     })?;
 
     let theta = opt.params;
-    let (vcov, se_all, hessian_repaired) = hessian_covariance(&theta, |th| {
+    let (oim_cov, oim_se, oim_repaired) = hessian_covariance(&theta, |th| {
         let (_, g) = eval_csw2014_ll_grad(&prep, th, &gh_nodes, &gh_weights)?;
         Ok(g.into_iter().map(|v| -v).collect())
     })?;
+    let (vcov, se_all, vce_repaired) = if spec.vce == VceType::Oim {
+        (oim_cov, oim_se, false)
+    } else {
+        let mut scores = DenseMatrix::zeros(prep.n_panels, d);
+        let _ =
+            eval_csw2014_ll_grad_scores(&prep, &theta, &gh_nodes, &gh_weights, Some(&mut scores))?;
+        apply_vce(&oim_cov, &scores, spec.vce, None)?
+    };
+    let hessian_repaired = oim_repaired || vce_repaired;
 
     let beta = theta[..prep.k_x].to_vec();
     let beta_se = se_all[..prep.k_x].to_vec();
@@ -1045,9 +1255,9 @@ fn fit_tfe_csw2014(spec: &PanelSpec) -> Result<PanelFit, SfError> {
                 if wq <= 1e-18 {
                     continue;
                 }
-                let sc_q = score_from_cond_trunc_norm(mu_star_q, sig_star, spec.alpha)?;
-                jlms_u += wq * sc_q.jlms_u;
-                bc88_eff += wq * sc_q.bc88_eff;
+                let (ju, bc) = jlms_and_bc88_only(mu_star_q, sig_star);
+                jlms_u += wq * ju;
+                bc88_eff += wq * bc;
             }
             sum_u_firm += jlms_u;
 
@@ -1112,6 +1322,8 @@ fn fit_tfe_csw2014(spec: &PanelSpec) -> Result<PanelFit, SfError> {
 
     let overall_efficiency: Vec<f64> = efficiency.iter().map(|e| e.bc88_eff).collect();
     let efficiency_summary = summarize_scores(&efficiency);
+    let (wald_chi2, wald_df) = wald_joint_slopes(&prep.x_all, &beta, &vcov)?;
+    let wald_p_value = chi2_sf(wald_chi2, wald_df);
 
     Ok(PanelFit {
         model: spec.model,
@@ -1149,13 +1361,19 @@ fn fit_tfe_csw2014(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         grad_inf_norm: opt.grad_inf_norm,
         iterations: opt.iterations,
         hessian_repaired,
+        vce: spec.vce,
+        wald_chi2,
+        wald_df,
+        wald_p_value,
+        n_singletons_dropped: prep.n_singletons_dropped,
     })
 }
 
 /// Evaluates concentrated dummy Greene (2005) TFE log-likelihood & Envelope-Theorem gradient.
-fn eval_tfe_dummy_ll_grad(
+fn eval_tfe_dummy_ll_grad_scores(
     prep: &PreparedPanel,
     theta: &[f64],
+    mut panel_scores: Option<&mut DenseMatrix>,
 ) -> Result<(f64, Vec<f64>, Vec<f64>), SfError> {
     let k_x = prep.k_x;
     let d = k_x + 2;
@@ -1170,42 +1388,52 @@ fn eval_tfe_dummy_ll_grad(
     let su2 = tau_u.exp();
     let sv2 = tau_v.exp();
     let s2 = su2 + sv2;
+    let inv_s2 = 1.0 / s2;
+    let inv_s2_sq = inv_s2 * inv_s2;
+    let ln_s2 = s2.ln();
     let sig = s2.sqrt();
     let su = su2.sqrt();
     let sv = sv2.sqrt();
     let lam = su / sv;
-    let ln_pi_over_2 = (0.5 * PI).ln();
+    let c_a = -prep.s * lam / sig;
+    let c_de = prep.s * lam / sig;
+    let c_const = -0.5 * (0.5 * PI).ln() - 0.5 * ln_s2;
+    let c_tu_0 = -0.5 * su2 * inv_s2;
+    let c_tu_m = 0.5 * sv2 * inv_s2;
+    let c_tu_e2 = 0.5 * su2 * inv_s2_sq;
+    let c_tv_0 = -0.5 * sv2 * inv_s2;
+    let c_tv_m = -0.5 * (su2 + 2.0 * sv2) * inv_s2;
+    let c_tv_e2 = 0.5 * sv2 * inv_s2_sq;
     let s = prep.s;
 
     let mut alphas = vec![0.0; prep.n_panels];
     let mut total_ll = 0.0;
     let mut total_g = vec![0.0; d];
+    let mut r_raw = vec![0.0; prep.max_t];
 
     for (i, g) in prep.groups.iter().enumerate() {
         let t_len = g.y.len();
-        let mut r_raw = Vec::with_capacity(t_len);
         let mut r_sum = 0.0;
         for r in 0..t_len {
+            let x_row = g.x.row(r);
             let mut xb = 0.0;
-            for (j, &bj) in beta.iter().enumerate() {
-                xb += g.x.get(r, j) * bj;
+            for j in 0..k_x {
+                xb += x_row[j] * beta[j];
             }
             let diff = g.y[r] - xb;
             r_sum += diff;
-            r_raw.push(diff);
+            r_raw[r] = diff;
         }
         let mut alpha_i = r_sum / (t_len as f64) + s * (2.0 / PI).sqrt() * su;
-        // 1D Newton maximization over alpha_i (strictly concave HN log-likelihood)
         for _ in 0..20 {
             let mut gp = 0.0;
             let mut gpp = 0.0;
-            for &ri in &r_raw {
+            for &ri in &r_raw[..t_len] {
                 let e = ri - alpha_i;
-                let a = -s * e * lam / sig;
+                let a = c_a * e;
                 let (m, dm, _) = inv_mills_with_derivs(a);
-                let c = s * lam / sig;
-                gp += e / s2 + m * c;
-                gpp += -1.0 / s2 + dm * c * c;
+                gp += e * inv_s2 + m * c_de;
+                gpp += -inv_s2 + dm * c_de * c_de;
             }
             let step = gp / (-gpp).max(1e-12);
             alpha_i += step;
@@ -1215,26 +1443,51 @@ fn eval_tfe_dummy_ll_grad(
         }
         alphas[i] = alpha_i;
 
-        for (r, &ri) in r_raw.iter().enumerate() {
-            let e = ri - alpha_i;
-            let a = -s * e * lam / sig;
-            let (m_a, _, _) = inv_mills_with_derivs(a);
-            total_ll += -0.5 * ln_pi_over_2 - 0.5 * s2.ln() + log_norm_cdf(a) - 0.5 * e * e / s2;
+        let mut g_i = [0.0_f64; 0];
+        let _ = &mut g_i;
+        let mut p_grad = if panel_scores.is_some() {
+            vec![0.0; d]
+        } else {
+            Vec::new()
+        };
+        let target_g: &mut [f64] = if panel_scores.is_some() {
+            &mut p_grad
+        } else {
+            &mut total_g
+        };
 
-            // Envelope Theorem: partial derivatives at alpha_i*(theta) equal total derivatives
-            let d_e = -m_a * (s * lam / sig) - e / s2;
+        for (r, &ri) in r_raw[..t_len].iter().enumerate() {
+            let e = ri - alpha_i;
+            let a = c_a * e;
+            let (lp_a, m_a) = log_phi_and_mills(a);
+            let e2 = e * e;
+            total_ll += c_const + lp_a - 0.5 * e2 * inv_s2;
+
+            let d_e = -m_a * c_de - e * inv_s2;
             let x_row = g.x.row(r);
             for j in 0..k_x {
-                total_g[j] -= d_e * x_row[j];
+                target_g[j] -= d_e * x_row[j];
             }
-            total_g[k_x] +=
-                -0.5 * su2 / s2 + m_a * (0.5 * a * sv2 / s2) + 0.5 * (e * e) * su2 / (s2 * s2);
-            total_g[k_x + 1] += -0.5 * sv2 / s2 - m_a * (0.5 * a * (su2 + 2.0 * sv2) / s2)
-                + 0.5 * (e * e) * sv2 / (s2 * s2);
+            let ma_a = m_a * a;
+            target_g[k_x] += c_tu_0 + ma_a * c_tu_m + e2 * c_tu_e2;
+            target_g[k_x + 1] += c_tv_0 + ma_a * c_tv_m + e2 * c_tv_e2;
+        }
+        if let Some(ref mut sm) = panel_scores {
+            sm.row_mut(i).copy_from_slice(&p_grad);
+            for j in 0..d {
+                total_g[j] += p_grad[j];
+            }
         }
     }
 
     Ok((total_ll, total_g, alphas))
+}
+
+fn eval_tfe_dummy_ll_grad(
+    prep: &PreparedPanel,
+    theta: &[f64],
+) -> Result<(f64, Vec<f64>, Vec<f64>), SfError> {
+    eval_tfe_dummy_ll_grad_scores(prep, theta, None)
 }
 
 fn fit_tfe_dummy(spec: &PanelSpec) -> Result<PanelFit, SfError> {
@@ -1280,10 +1533,18 @@ fn fit_tfe_dummy(spec: &PanelSpec) -> Result<PanelFit, SfError> {
 
     let theta = opt.params;
     let (_, _, firm_effects) = eval_tfe_dummy_ll_grad(&prep, &theta)?;
-    let (vcov, se_all, hessian_repaired) = hessian_covariance(&theta, |th| {
+    let (oim_cov, oim_se, oim_repaired) = hessian_covariance(&theta, |th| {
         let (_, g, _) = eval_tfe_dummy_ll_grad(&prep, th)?;
         Ok(g.into_iter().map(|v| -v).collect())
     })?;
+    let (vcov, se_all, vce_repaired) = if spec.vce == VceType::Oim {
+        (oim_cov, oim_se, false)
+    } else {
+        let mut scores = DenseMatrix::zeros(prep.n_panels, d);
+        let _ = eval_tfe_dummy_ll_grad_scores(&prep, &theta, Some(&mut scores))?;
+        apply_vce(&oim_cov, &scores, spec.vce, None)?
+    };
+    let hessian_repaired = oim_repaired || vce_repaired;
 
     let beta = theta[..prep.k_x].to_vec();
     let beta_se = se_all[..prep.k_x].to_vec();
@@ -1325,6 +1586,8 @@ fn fit_tfe_dummy(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     let ols_fe_ll = -0.5 * (prep.n_obs as f64) * ((2.0 * PI * base_var).ln() + 1.0);
     let lr_stat_vs_ols = (2.0 * (opt.log_lik - ols_fe_ll)).max(0.0);
     let k_p = (theta.len() + prep.n_panels) as f64;
+    let (wald_chi2, wald_df) = wald_joint_slopes(&prep.x_all, &beta, &vcov)?;
+    let wald_p_value = chi2_sf(wald_chi2, wald_df);
 
     Ok(PanelFit {
         model: spec.model,
@@ -1362,16 +1625,23 @@ fn fit_tfe_dummy(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         grad_inf_norm: opt.grad_inf_norm,
         iterations: opt.iterations,
         hessian_repaired,
+        vce: spec.vce,
+        wald_chi2,
+        wald_df,
+        wald_p_value,
+        n_singletons_dropped: prep.n_singletons_dropped,
     })
 }
 
-/// Evaluates Greene (2005) True Random Effects Halton QMC simulated log-likelihood & gradient.
+/// Evaluates Greene (2005) True Random Effects Halton QMC simulated log-likelihood & gradient
+/// with zero inner-loop heap allocations, flat L1-resident draw buffers, and fused `log_phi_and_mills`.
 /// `theta = [beta (k_x), tau_u, tau_v, tau_alpha]`.
-fn eval_tre_halton_ll_grad(
+fn eval_tre_halton_ll_grad_scores(
     prep: &PreparedPanel,
     theta: &[f64],
     draws: &[f64],
     n_draws: usize,
+    mut panel_scores: Option<&mut DenseMatrix>,
 ) -> Result<(f64, Vec<f64>), SfError> {
     let k_x = prep.k_x;
     let d = k_x + 3;
@@ -1388,84 +1658,139 @@ fn eval_tre_halton_ll_grad(
     let sv2 = tau_v.exp();
     let sa = (0.5 * tau_a).exp();
     let s2 = su2 + sv2;
+    let inv_s2 = 1.0 / s2;
+    let inv_s2_sq = inv_s2 * inv_s2;
     let sig = s2.sqrt();
     let su = su2.sqrt();
     let sv = sv2.sqrt();
     let lam = su / sv;
-    let ln_pi_over_2 = (0.5 * PI).ln();
+    let c_const = -0.5 * (0.5 * PI).ln() - 0.5 * s2.ln();
+    let c_a = -prep.s * lam / sig;
+    let c_de = prep.s * lam / sig;
+    let c_tu_0 = -0.5 * su2 * inv_s2;
+    let c_tu_m = 0.5 * sv2 * inv_s2;
+    let c_tu_e2 = 0.5 * su2 * inv_s2_sq;
+    let c_tv_0 = -0.5 * sv2 * inv_s2;
+    let c_tv_m = -0.5 * (su2 + 2.0 * sv2) * inv_s2;
+    let c_tv_e2 = 0.5 * sv2 * inv_s2_sq;
     let ln_r = (n_draws as f64).ln();
-    let s = prep.s;
 
-    parallel_panel_sum(prep.n_panels, d, n_draws * 4, |i| {
+    let eval_one_panel = |i: usize,
+                          base_e: &mut [f64],
+                          log_f_r: &mut [f64],
+                          g_flat: &mut [f64],
+                          g_out: &mut [f64]|
+     -> Result<f64, SfError> {
         let g = &prep.groups[i];
         let t_len = g.y.len();
         let draw_base = i * n_draws;
 
-        let mut base_e = Vec::with_capacity(t_len);
         for r in 0..t_len {
+            let x_row = g.x.row(r);
             let mut xb = 0.0;
-            for (j, &bj) in beta.iter().enumerate() {
-                xb += g.x.get(r, j) * bj;
+            for j in 0..k_x {
+                xb += x_row[j] * beta[j];
             }
-            base_e.push(g.y[r] - xb);
+            base_e[r] = g.y[r] - xb;
         }
 
-        let mut log_f_r = Vec::with_capacity(n_draws);
-        let mut g_r = vec![vec![0.0; d]; n_draws];
         let mut max_lf = f64::NEG_INFINITY;
-
         for r_draw in 0..n_draws {
-            let h = draws[draw_base + r_draw];
-            let alpha_r = sa * h;
+            let alpha_r = sa * draws[draw_base + r_draw];
+            let gr = &mut g_flat[r_draw * d..(r_draw + 1) * d];
+            gr.fill(0.0);
             let mut lf = 0.0;
-            let mut gr = vec![0.0; d];
+            let mut g_tu = 0.0;
+            let mut g_tv = 0.0;
+            let mut g_ta = 0.0;
 
-            for (t_idx, &be) in base_e.iter().enumerate() {
+            for (t_idx, &be) in base_e[..t_len].iter().enumerate() {
                 let e = be - alpha_r;
-                let a = -s * e * lam / sig;
-                let (m_a, _, _) = inv_mills_with_derivs(a);
-                lf += -0.5 * ln_pi_over_2 - 0.5 * s2.ln() + log_norm_cdf(a) - 0.5 * e * e / s2;
+                let a = c_a * e;
+                let (lp_a, m_a) = log_phi_and_mills(a);
+                let e2 = e * e;
+                lf += c_const + lp_a - 0.5 * e2 * inv_s2;
 
-                let d_e = -m_a * (s * lam / sig) - e / s2;
+                let d_e = -m_a * c_de - e * inv_s2;
                 let x_row = g.x.row(t_idx);
                 for j in 0..k_x {
                     gr[j] -= d_e * x_row[j];
                 }
-                gr[k_x] +=
-                    -0.5 * su2 / s2 + m_a * (0.5 * a * sv2 / s2) + 0.5 * (e * e) * su2 / (s2 * s2);
-                gr[k_x + 1] += -0.5 * sv2 / s2 - m_a * (0.5 * a * (su2 + 2.0 * sv2) / s2)
-                    + 0.5 * (e * e) * sv2 / (s2 * s2);
-                gr[k_x + 2] -= 0.5 * d_e * alpha_r;
+                let ma_a = m_a * a;
+                g_tu += c_tu_0 + ma_a * c_tu_m + e2 * c_tu_e2;
+                g_tv += c_tv_0 + ma_a * c_tv_m + e2 * c_tv_e2;
+                g_ta -= 0.5 * d_e * alpha_r;
             }
+            gr[k_x] = g_tu;
+            gr[k_x + 1] = g_tv;
+            gr[k_x + 2] = g_ta;
+
             if lf > max_lf {
                 max_lf = lf;
             }
-            log_f_r.push(lf);
-            g_r[r_draw] = gr;
+            log_f_r[r_draw] = lf;
         }
 
         let mut sum_exp = 0.0;
-        let mut weights = Vec::with_capacity(n_draws);
-        for &lf in &log_f_r {
-            let w = (lf - max_lf).exp();
+        for lf in &mut log_f_r[..n_draws] {
+            let w = (*lf - max_lf).exp();
             sum_exp += w;
-            weights.push(w);
+            *lf = w;
         }
         let li = max_lf + sum_exp.ln() - ln_r;
         if !li.is_finite() {
             return Err(SfError::NumericalError("non-finite TRE SMLE ll".into()));
         }
 
-        let mut grad = vec![0.0; d];
         let inv_sum = 1.0 / sum_exp;
-        for (r_draw, &w) in weights.iter().enumerate() {
-            let wr = w * inv_sum;
+        for r_draw in 0..n_draws {
+            let wr = log_f_r[r_draw] * inv_sum;
+            let gr = &g_flat[r_draw * d..(r_draw + 1) * d];
             for j in 0..d {
-                grad[j] += wr * g_r[r_draw][j];
+                g_out[j] += wr * gr[j];
             }
         }
-        Ok((li, grad))
+        Ok(li)
+    };
+
+    if let Some(ref mut scores_mat) = panel_scores {
+        let mut total_ll = 0.0;
+        let mut total_g = vec![0.0; d];
+        let mut base_e = vec![0.0; prep.max_t];
+        let mut log_f_r = vec![0.0; n_draws];
+        let mut g_flat = vec![0.0; n_draws * d];
+        for i in 0..prep.n_panels {
+            let s_row = scores_mat.row_mut(i);
+            s_row.fill(0.0);
+            let li = eval_one_panel(i, &mut base_e, &mut log_f_r, &mut g_flat, s_row)?;
+            total_ll += li;
+            for j in 0..d {
+                total_g[j] += s_row[j];
+            }
+        }
+        return Ok((total_ll, total_g));
+    }
+
+    parallel_panel_chunk(prep.n_panels, d, n_draws * 6, |start, end| {
+        let mut ll = 0.0;
+        let mut grad = vec![0.0; d];
+        let mut base_e = vec![0.0; prep.max_t];
+        let mut log_f_r = vec![0.0; n_draws];
+        let mut g_flat = vec![0.0; n_draws * d];
+        for i in start..end {
+            ll += eval_one_panel(i, &mut base_e, &mut log_f_r, &mut g_flat, &mut grad)?;
+        }
+        Ok((ll, grad))
     })
+}
+
+fn eval_tre_halton_ll_grad(
+    prep: &PreparedPanel,
+    theta: &[f64],
+    draws: &[f64],
+    n_draws: usize,
+) -> Result<(f64, Vec<f64>), SfError> {
+    eval_tre_halton_ll_grad_scores(prep, theta, draws, n_draws, None)
 }
 
 fn fit_tre_halton(spec: &PanelSpec) -> Result<PanelFit, SfError> {
@@ -1507,10 +1832,18 @@ fn fit_tre_halton(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     })?;
 
     let theta = opt.params;
-    let (vcov, se_all, hessian_repaired) = hessian_covariance(&theta, |th| {
+    let (oim_cov, oim_se, oim_repaired) = hessian_covariance(&theta, |th| {
         let (_, g) = eval_tre_halton_ll_grad(&prep, th, &draws, n_draws)?;
         Ok(g.into_iter().map(|v| -v).collect())
     })?;
+    let (vcov, se_all, vce_repaired) = if spec.vce == VceType::Oim {
+        (oim_cov, oim_se, false)
+    } else {
+        let mut scores = DenseMatrix::zeros(prep.n_panels, d);
+        let _ = eval_tre_halton_ll_grad_scores(&prep, &theta, &draws, n_draws, Some(&mut scores))?;
+        apply_vce(&oim_cov, &scores, spec.vce, None)?
+    };
+    let hessian_repaired = oim_repaired || vce_repaired;
 
     let beta = theta[..prep.k_x].to_vec();
     let beta_se = se_all[..prep.k_x].to_vec();
@@ -1590,9 +1923,9 @@ fn fit_tre_halton(spec: &PanelSpec) -> Result<PanelFit, SfError> {
                 }
                 let e = base_e[r] - sigma_alpha * draws[draw_base + r_draw];
                 let mu_star = -prep.s * e * su2 / s2;
-                let sc = score_from_cond_trunc_norm(mu_star, sig_star, spec.alpha)?;
-                jlms_u += w * sc.jlms_u;
-                bc88_eff += w * sc.bc88_eff;
+                let (ju, bc) = jlms_and_bc88_only(mu_star, sig_star);
+                jlms_u += w * ju;
+                bc88_eff += w * bc;
             }
             let e_post = base_e[r] - alpha_post;
             let sc_post =
@@ -1613,6 +1946,8 @@ fn fit_tre_halton(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     let efficiency_summary = summarize_scores(&efficiency);
     let lr_stat_vs_ols = (2.0 * (opt.log_lik - ols.log_lik)).max(0.0);
     let k_p = theta.len() as f64;
+    let (wald_chi2, wald_df) = wald_joint_slopes(&prep.x_all, &beta, &vcov)?;
+    let wald_p_value = chi2_sf(wald_chi2, wald_df);
 
     Ok(PanelFit {
         model: spec.model,
@@ -1650,17 +1985,24 @@ fn fit_tre_halton(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         grad_inf_norm: opt.grad_inf_norm,
         iterations: opt.iterations,
         hessian_repaired,
+        vce: spec.vce,
+        wald_chi2,
+        wald_df,
+        wald_p_value,
+        n_singletons_dropped: prep.n_singletons_dropped,
     })
 }
 
-/// Evaluates KLH (2014) 4-component joint 2D Halton QMC simulated log-likelihood & gradient.
+/// Evaluates KLH (2014) 4-component joint 2D Halton QMC simulated log-likelihood & gradient
+/// with zero inner-loop heap allocations and fused `log_phi_and_mills`.
 /// `theta = [beta (k_x), tau_u, tau_v, tau_mu, tau_eta]`.
-fn eval_klh_joint_ll_grad(
+fn eval_klh_joint_ll_grad_scores(
     prep: &PreparedPanel,
     theta: &[f64],
     z_mu_draws: &[f64],
     z_eta_half_draws: &[f64],
     n_draws: usize,
+    mut panel_scores: Option<&mut DenseMatrix>,
 ) -> Result<(f64, Vec<f64>), SfError> {
     let k_x = prep.k_x;
     let d = k_x + 4;
@@ -1679,88 +2021,144 @@ fn eval_klh_joint_ll_grad(
     let smu = (0.5 * tau_mu).exp();
     let seta = (0.5 * tau_eta).exp();
     let s2 = su2 + sv2;
+    let inv_s2 = 1.0 / s2;
+    let inv_s2_sq = inv_s2 * inv_s2;
     let sig = s2.sqrt();
     let su = su2.sqrt();
     let sv = sv2.sqrt();
     let lam = su / sv;
-    let ln_pi_over_2 = (0.5 * PI).ln();
+    let c_const = -0.5 * (0.5 * PI).ln() - 0.5 * s2.ln();
+    let c_a = -prep.s * lam / sig;
+    let c_de = prep.s * lam / sig;
+    let c_tu_0 = -0.5 * su2 * inv_s2;
+    let c_tu_m = 0.5 * sv2 * inv_s2;
+    let c_tu_e2 = 0.5 * su2 * inv_s2_sq;
+    let c_tv_0 = -0.5 * sv2 * inv_s2;
+    let c_tv_m = -0.5 * (su2 + 2.0 * sv2) * inv_s2;
+    let c_tv_e2 = 0.5 * sv2 * inv_s2_sq;
     let ln_r = (n_draws as f64).ln();
     let s = prep.s;
 
-    parallel_panel_sum(prep.n_panels, d, n_draws * 5, |i| {
+    let eval_one_panel = |i: usize,
+                          base_e: &mut [f64],
+                          log_f_r: &mut [f64],
+                          g_flat: &mut [f64],
+                          g_out: &mut [f64]|
+     -> Result<f64, SfError> {
         let g = &prep.groups[i];
         let t_len = g.y.len();
         let draw_base = i * n_draws;
 
-        let mut base_e = Vec::with_capacity(t_len);
         for r in 0..t_len {
+            let x_row = g.x.row(r);
             let mut xb = 0.0;
-            for (j, &bj) in beta.iter().enumerate() {
-                xb += g.x.get(r, j) * bj;
+            for j in 0..k_x {
+                xb += x_row[j] * beta[j];
             }
-            base_e.push(g.y[r] - xb);
+            base_e[r] = g.y[r] - xb;
         }
 
-        let mut log_f_r = Vec::with_capacity(n_draws);
-        let mut g_r = vec![vec![0.0; d]; n_draws];
         let mut max_lf = f64::NEG_INFINITY;
-
         for r_draw in 0..n_draws {
-            let h1 = z_mu_draws[draw_base + r_draw];
-            let h2 = z_eta_half_draws[draw_base + r_draw];
-            let mu_r = smu * h1;
-            let eta_r = seta * h2;
+            let mu_r = smu * z_mu_draws[draw_base + r_draw];
+            let eta_r = seta * z_eta_half_draws[draw_base + r_draw];
             let comp_r = mu_r - s * eta_r;
-
+            let gr = &mut g_flat[r_draw * d..(r_draw + 1) * d];
+            gr.fill(0.0);
             let mut lf = 0.0;
-            let mut gr = vec![0.0; d];
+            let mut g_tu = 0.0;
+            let mut g_tv = 0.0;
+            let mut g_tmu = 0.0;
+            let mut g_teta = 0.0;
 
-            for (t_idx, &be) in base_e.iter().enumerate() {
+            for (t_idx, &be) in base_e[..t_len].iter().enumerate() {
                 let e = be - comp_r;
-                let a = -s * e * lam / sig;
-                let (m_a, _, _) = inv_mills_with_derivs(a);
-                lf += -0.5 * ln_pi_over_2 - 0.5 * s2.ln() + log_norm_cdf(a) - 0.5 * e * e / s2;
+                let a = c_a * e;
+                let (lp_a, m_a) = log_phi_and_mills(a);
+                let e2 = e * e;
+                lf += c_const + lp_a - 0.5 * e2 * inv_s2;
 
-                let d_e = -m_a * (s * lam / sig) - e / s2;
+                let d_e = -m_a * c_de - e * inv_s2;
                 let x_row = g.x.row(t_idx);
                 for j in 0..k_x {
                     gr[j] -= d_e * x_row[j];
                 }
-                gr[k_x] +=
-                    -0.5 * su2 / s2 + m_a * (0.5 * a * sv2 / s2) + 0.5 * (e * e) * su2 / (s2 * s2);
-                gr[k_x + 1] += -0.5 * sv2 / s2 - m_a * (0.5 * a * (su2 + 2.0 * sv2) / s2)
-                    + 0.5 * (e * e) * sv2 / (s2 * s2);
-                gr[k_x + 2] -= 0.5 * d_e * mu_r;
-                gr[k_x + 3] += 0.5 * d_e * s * eta_r;
+                let ma_a = m_a * a;
+                g_tu += c_tu_0 + ma_a * c_tu_m + e2 * c_tu_e2;
+                g_tv += c_tv_0 + ma_a * c_tv_m + e2 * c_tv_e2;
+                g_tmu -= 0.5 * d_e * mu_r;
+                g_teta += 0.5 * d_e * s * eta_r;
             }
+            gr[k_x] = g_tu;
+            gr[k_x + 1] = g_tv;
+            gr[k_x + 2] = g_tmu;
+            gr[k_x + 3] = g_teta;
             if lf > max_lf {
                 max_lf = lf;
             }
-            log_f_r.push(lf);
-            g_r[r_draw] = gr;
+            log_f_r[r_draw] = lf;
         }
 
         let mut sum_exp = 0.0;
-        let mut weights = Vec::with_capacity(n_draws);
-        for &lf in &log_f_r {
-            let w = (lf - max_lf).exp();
+        for lf in &mut log_f_r[..n_draws] {
+            let w = (*lf - max_lf).exp();
             sum_exp += w;
-            weights.push(w);
+            *lf = w;
         }
         let li = max_lf + sum_exp.ln() - ln_r;
         if !li.is_finite() {
             return Err(SfError::NumericalError("non-finite KLH SMLE ll".into()));
         }
-        let mut grad = vec![0.0; d];
         let inv_sum = 1.0 / sum_exp;
-        for (r_draw, &w) in weights.iter().enumerate() {
-            let wr = w * inv_sum;
+        for r_draw in 0..n_draws {
+            let wr = log_f_r[r_draw] * inv_sum;
+            let gr = &g_flat[r_draw * d..(r_draw + 1) * d];
             for j in 0..d {
-                grad[j] += wr * g_r[r_draw][j];
+                g_out[j] += wr * gr[j];
             }
         }
-        Ok((li, grad))
+        Ok(li)
+    };
+
+    if let Some(ref mut scores_mat) = panel_scores {
+        let mut total_ll = 0.0;
+        let mut total_g = vec![0.0; d];
+        let mut base_e = vec![0.0; prep.max_t];
+        let mut log_f_r = vec![0.0; n_draws];
+        let mut g_flat = vec![0.0; n_draws * d];
+        for i in 0..prep.n_panels {
+            let s_row = scores_mat.row_mut(i);
+            s_row.fill(0.0);
+            let li = eval_one_panel(i, &mut base_e, &mut log_f_r, &mut g_flat, s_row)?;
+            total_ll += li;
+            for j in 0..d {
+                total_g[j] += s_row[j];
+            }
+        }
+        return Ok((total_ll, total_g));
+    }
+
+    parallel_panel_chunk(prep.n_panels, d, n_draws * 7, |start, end| {
+        let mut ll = 0.0;
+        let mut grad = vec![0.0; d];
+        let mut base_e = vec![0.0; prep.max_t];
+        let mut log_f_r = vec![0.0; n_draws];
+        let mut g_flat = vec![0.0; n_draws * d];
+        for i in start..end {
+            ll += eval_one_panel(i, &mut base_e, &mut log_f_r, &mut g_flat, &mut grad)?;
+        }
+        Ok((ll, grad))
     })
+}
+
+fn eval_klh_joint_ll_grad(
+    prep: &PreparedPanel,
+    theta: &[f64],
+    z_mu_draws: &[f64],
+    z_eta_half_draws: &[f64],
+    n_draws: usize,
+) -> Result<(f64, Vec<f64>), SfError> {
+    eval_klh_joint_ll_grad_scores(prep, theta, z_mu_draws, z_eta_half_draws, n_draws, None)
 }
 
 fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
@@ -1830,8 +2228,8 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     let mut step2_spec = PanelSpec::new(
         prep.y_all.clone(),
         x_act,
-        spec.ids.clone(),
-        spec.time.clone(),
+        prep.ids_all.clone(),
+        prep.time_all.clone(),
         spec.frontier,
         PanelModel::TfeChenSchmidtWang2014,
     );
@@ -1953,6 +2351,13 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         let lr = (2.0 * (ll - ols.log_lik)).max(0.0);
 
         let efficiency_summary = summarize_scores(&efficiency);
+        let mut vcov_3s = DenseMatrix::identity(d);
+        for (ac_i, &c) in active_cols.iter().enumerate() {
+            let se_val = ols_within.se[ac_i];
+            vcov_3s.set(c, c, se_val * se_val);
+        }
+        let (wald_chi2, wald_df) = wald_joint_slopes(&prep.x_all, &beta_step1, &vcov_3s)?;
+        let wald_p_value = chi2_sf(wald_chi2, wald_df);
         return Ok(PanelFit {
             model: spec.model,
             frontier: spec.frontier,
@@ -1980,7 +2385,7 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
             bic: -2.0 * ll + k_p * (prep.n_obs as f64).ln(),
             skewness,
             theta,
-            vcov: DenseMatrix::identity(d),
+            vcov: vcov_3s,
             efficiency,
             persistent_efficiency,
             overall_efficiency,
@@ -1989,6 +2394,11 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
             grad_inf_norm: step2_fit.grad_inf_norm.max(step3_fit.grad_inf_norm),
             iterations: step2_fit.iterations + step3_fit.iterations,
             hessian_repaired: false,
+            vce: spec.vce,
+            wald_chi2,
+            wald_df,
+            wald_p_value,
+            n_singletons_dropped: prep.n_singletons_dropped,
         });
     }
 
@@ -2036,10 +2446,25 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     })?;
 
     let theta = opt.params;
-    let (vcov, se_all, hessian_repaired) = hessian_covariance(&theta, |th| {
+    let (oim_cov, oim_se, oim_repaired) = hessian_covariance(&theta, |th| {
         let (_, g) = eval_klh_joint_ll_grad(&prep, th, &z_mu_draws, &z_eta_half_draws, n_draws)?;
         Ok(g.into_iter().map(|v| -v).collect())
     })?;
+    let (vcov, se_all, vce_repaired) = if spec.vce == VceType::Oim {
+        (oim_cov, oim_se, false)
+    } else {
+        let mut scores = DenseMatrix::zeros(prep.n_panels, d);
+        let _ = eval_klh_joint_ll_grad_scores(
+            &prep,
+            &theta,
+            &z_mu_draws,
+            &z_eta_half_draws,
+            n_draws,
+            Some(&mut scores),
+        )?;
+        apply_vce(&oim_cov, &scores, spec.vce, None)?
+    };
+    let hessian_repaired = oim_repaired || vce_repaired;
 
     let beta = theta[..prep.k_x].to_vec();
     let beta_se = se_all[..prep.k_x].to_vec();
@@ -2141,10 +2566,10 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
                 let mu_r = sigma_mu * z_mu_draws[draw_base + r_draw];
                 let eta_r = sigma_eta * z_eta_half_draws[draw_base + r_draw];
                 let e = base_e[r] - (mu_r - prep.s * eta_r);
-                let sc = score_from_cond_trunc_norm(-prep.s * e * su2 / s2, sig_star, spec.alpha)?;
-                jlms_u += w * sc.jlms_u;
-                rte_post += w * sc.bc88_eff;
-                ote_post += w * (-eta_r).exp() * sc.bc88_eff;
+                let (ju, bc) = jlms_and_bc88_only(-prep.s * e * su2 / s2, sig_star);
+                jlms_u += w * ju;
+                rte_post += w * bc;
+                ote_post += w * (-eta_r).exp() * bc;
             }
             let e_post = base_e[r] - (mu_post - prep.s * eta_post);
             let sc_post =
@@ -2165,6 +2590,8 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     let efficiency_summary = summarize_scores(&efficiency);
     let lr_stat_vs_ols = (2.0 * (opt.log_lik - ols.log_lik)).max(0.0);
     let k_p = theta.len() as f64;
+    let (wald_chi2, wald_df) = wald_joint_slopes(&prep.x_all, &beta, &vcov)?;
+    let wald_p_value = chi2_sf(wald_chi2, wald_df);
 
     Ok(PanelFit {
         model: spec.model,
@@ -2202,6 +2629,11 @@ fn fit_klh_four_component(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         grad_inf_norm: opt.grad_inf_norm,
         iterations: opt.iterations,
         hessian_repaired,
+        vce: spec.vce,
+        wald_chi2,
+        wald_df,
+        wald_p_value,
+        n_singletons_dropped: prep.n_singletons_dropped,
     })
 }
 
@@ -2244,7 +2676,11 @@ fn unpack_chol_lower(params: &[f64], k: usize) -> Result<DenseMatrix, SfError> {
     Ok(l)
 }
 
-fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfError> {
+fn eval_kk_ll_grad_scores(
+    kd: &KkData,
+    theta: &[f64],
+    mut obs_scores: Option<&mut DenseMatrix>,
+) -> Result<(f64, Vec<f64>), SfError> {
     let k_x = kd.k_x;
     let k_end = kd.k_end;
     let q_iv = kd.q_iv;
@@ -2282,6 +2718,11 @@ fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfErro
     let off_pi = off_omega + p_v;
     let off_chol = off_pi + n_pi;
 
+    let mut eps = vec![0.0; k_end];
+    let mut xi = vec![0.0; k_end];
+    let mut omega_inv_eps = vec![0.0; k_end];
+    let mut row_g = vec![0.0; d];
+
     for i in 0..kd.n {
         let x_row = kd.x.row(i);
         let ziv_row = kd.z_iv.row(i);
@@ -2289,8 +2730,6 @@ fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfErro
         let zu_row = kd.z_u.row(i);
         let wv_row = kd.w_v.row(i);
 
-        // Reduced form residual eps_i = x_end_i - Pi^T * z_iv_i
-        let mut eps = vec![0.0; k_end];
         for m in 0..k_end {
             let mut pred = 0.0;
             for q in 0..q_iv {
@@ -2299,8 +2738,6 @@ fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfErro
             eps[m] = xend_row[m] - pred;
         }
 
-        // Forward solve L * xi = eps -> xi = L^-1 eps
-        let mut xi = vec![0.0; k_end];
         let mut xi_sq = 0.0;
         for r in 0..k_end {
             let mut sum = eps[r];
@@ -2312,10 +2749,8 @@ fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfErro
             xi_sq += val * val;
         }
 
-        // Reduced-form MVN log-likelihood: -0.5*K*ln(2*pi) - sum_log_diag - 0.5*||xi||^2
         let ll_rf = -0.5 * (k_end as f64) * ln_2pi - sum_log_diag - 0.5 * xi_sq;
 
-        // Conditional frontier residual e_i = y_i - x_i' beta - eta' eps_i
         let mut xb = 0.0;
         for j in 0..k_x {
             xb += x_row[j] * beta[j];
@@ -2342,41 +2777,28 @@ fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfErro
         let su2 = tau_u.exp();
         let sw2 = tau_w.exp();
         let s2 = su2 + sw2;
+        let inv_s2 = 1.0 / s2;
         let sig = s2.sqrt();
         let su = su2.sqrt();
         let sw = sw2.sqrt();
         let lam = su / sw;
         let a = -s * e * lam / sig;
-        let (m_a, _, _) = inv_mills_with_derivs(a);
+        let (lp_a, m_a) = log_phi_and_mills(a);
+        let e2 = e * e;
 
-        let ll_sfa = -0.5 * ln_pi_over_2 - 0.5 * s2.ln() + log_norm_cdf(a) - 0.5 * e * e / s2;
+        let ll_sfa = -0.5 * ln_pi_over_2 - 0.5 * s2.ln() + lp_a - 0.5 * e2 * inv_s2;
         let li = ll_rf + ll_sfa;
         if !li.is_finite() {
             return Err(SfError::NumericalError("non-finite KK17 ll".into()));
         }
         total_ll += li;
 
-        // Derivatives of ll_sfa wrt e, tau_u, tau_w
-        let d_e = -m_a * (s * lam / sig) - e / s2;
-        let d_tu = -0.5 * su2 / s2 + m_a * (0.5 * a * sw2 / s2) + 0.5 * (e * e) * su2 / (s2 * s2);
-        let d_tw = -0.5 * sw2 / s2 - m_a * (0.5 * a * (su2 + 2.0 * sw2) / s2)
-            + 0.5 * (e * e) * sw2 / (s2 * s2);
+        let d_e = -m_a * (s * lam / sig) - e * inv_s2;
+        let d_tu =
+            -0.5 * su2 * inv_s2 + m_a * (0.5 * a * sw2 * inv_s2) + 0.5 * e2 * su2 * inv_s2 * inv_s2;
+        let d_tw = -0.5 * sw2 * inv_s2 - m_a * (0.5 * a * (su2 + 2.0 * sw2) * inv_s2)
+            + 0.5 * e2 * sw2 * inv_s2 * inv_s2;
 
-        for j in 0..k_x {
-            grad[j] -= d_e * x_row[j];
-        }
-        for m in 0..k_end {
-            grad[off_eta + m] -= d_e * eps[m];
-        }
-        for j in 0..p_u {
-            grad[off_gamma + j] += d_tu * zu_row[j];
-        }
-        for j in 0..p_v {
-            grad[off_omega + j] += d_tw * wv_row[j];
-        }
-
-        // Backsolve d(ll_rf)/d(eps) = -L^{-T} xi = -Omega^-1 eps
-        let mut omega_inv_eps = vec![0.0; k_end];
         for r in (0..k_end).rev() {
             let mut sum = xi[r];
             for (c, &oc) in omega_inv_eps.iter().enumerate().skip(r + 1) {
@@ -2385,32 +2807,81 @@ fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfErro
             omega_inv_eps[r] = sum / l_mat.get(r, r);
         }
 
-        // d(li)/d(eps_m) = -omega_inv_eps[m] - d_e * eta[m]
-        // Since eps_m = x_end_m - z_iv' Pi_{.,m}, d(eps_m)/d(Pi_{q,m}) = -z_iv[q]
-        for m in 0..k_end {
-            let d_li_deps_m = -omega_inv_eps[m] - d_e * eta[m];
-            for q in 0..q_iv {
-                grad[off_pi + q * k_end + m] -= d_li_deps_m * ziv_row[q];
+        if let Some(ref mut sm) = obs_scores {
+            row_g.fill(0.0);
+            for j in 0..k_x {
+                row_g[j] = -d_e * x_row[j];
             }
-        }
-
-        // Gradient wrt L entries: d(-0.5 * ||L^-1 eps||^2)/dL_{rc} = omega_inv_eps[r] * xi[c]
-        let mut chol_idx = 0usize;
-        for (r, &o_r) in omega_inv_eps.iter().enumerate() {
-            for (c, &x_c) in xi.iter().enumerate().take(r + 1) {
-                let d_l = o_r * x_c;
-                if r == c {
-                    // Parameterized as log(L_rr) -> d/d(log L_rr) = -1 + L_rr * d_l
-                    grad[off_chol + chol_idx] += -1.0 + l_mat.get(r, r) * d_l;
-                } else {
-                    grad[off_chol + chol_idx] += d_l;
+            for m in 0..k_end {
+                row_g[off_eta + m] = -d_e * eps[m];
+            }
+            for j in 0..p_u {
+                row_g[off_gamma + j] = d_tu * zu_row[j];
+            }
+            for j in 0..p_v {
+                row_g[off_omega + j] = d_tw * wv_row[j];
+            }
+            for m in 0..k_end {
+                let d_li_deps_m = -omega_inv_eps[m] - d_e * eta[m];
+                for q in 0..q_iv {
+                    row_g[off_pi + q * k_end + m] = -d_li_deps_m * ziv_row[q];
                 }
-                chol_idx += 1;
+            }
+            let mut chol_idx = 0usize;
+            for (r, &o_r) in omega_inv_eps.iter().enumerate() {
+                for (c, &x_c) in xi.iter().enumerate().take(r + 1) {
+                    let d_l = o_r * x_c;
+                    if r == c {
+                        row_g[off_chol + chol_idx] = -1.0 + l_mat.get(r, r) * d_l;
+                    } else {
+                        row_g[off_chol + chol_idx] = d_l;
+                    }
+                    chol_idx += 1;
+                }
+            }
+            sm.row_mut(i).copy_from_slice(&row_g);
+            for j in 0..d {
+                grad[j] += row_g[j];
+            }
+        } else {
+            for j in 0..k_x {
+                grad[j] -= d_e * x_row[j];
+            }
+            for m in 0..k_end {
+                grad[off_eta + m] -= d_e * eps[m];
+            }
+            for j in 0..p_u {
+                grad[off_gamma + j] += d_tu * zu_row[j];
+            }
+            for j in 0..p_v {
+                grad[off_omega + j] += d_tw * wv_row[j];
+            }
+            for m in 0..k_end {
+                let d_li_deps_m = -omega_inv_eps[m] - d_e * eta[m];
+                for q in 0..q_iv {
+                    grad[off_pi + q * k_end + m] -= d_li_deps_m * ziv_row[q];
+                }
+            }
+            let mut chol_idx = 0usize;
+            for (r, &o_r) in omega_inv_eps.iter().enumerate() {
+                for (c, &x_c) in xi.iter().enumerate().take(r + 1) {
+                    let d_l = o_r * x_c;
+                    if r == c {
+                        grad[off_chol + chol_idx] += -1.0 + l_mat.get(r, r) * d_l;
+                    } else {
+                        grad[off_chol + chol_idx] += d_l;
+                    }
+                    chol_idx += 1;
+                }
             }
         }
     }
 
     Ok((total_ll, grad))
+}
+
+fn eval_kk_ll_grad(kd: &KkData, theta: &[f64]) -> Result<(f64, Vec<f64>), SfError> {
+    eval_kk_ll_grad_scores(kd, theta, None)
 }
 
 fn fit_karakaplan_kutlu(spec: &PanelSpec) -> Result<PanelFit, SfError> {
@@ -2537,10 +3008,23 @@ fn fit_karakaplan_kutlu(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     })?;
 
     let theta = opt.params;
-    let (vcov, se_all, hessian_repaired) = hessian_covariance(&theta, |th| {
+    let (oim_cov, oim_se, oim_repaired) = hessian_covariance(&theta, |th| {
         let (_, g) = eval_kk_ll_grad(&kd, th)?;
         Ok(g.into_iter().map(|v| -v).collect())
     })?;
+    let (vcov, se_all, vce_repaired) = if spec.vce == VceType::Oim {
+        (oim_cov, oim_se, false)
+    } else {
+        let mut scores = DenseMatrix::zeros(n, d);
+        let _ = eval_kk_ll_grad_scores(&kd, &theta, Some(&mut scores))?;
+        let cl_opt = if spec.vce == VceType::Cluster {
+            Some(prep.ids_all.as_slice())
+        } else {
+            None
+        };
+        apply_vce(&oim_cov, &scores, spec.vce, cl_opt)?
+    };
+    let hessian_repaired = oim_repaired || vce_repaired;
 
     let beta = theta[..kd.k_x].to_vec();
     let beta_se = se_all[..kd.k_x].to_vec();
@@ -2613,6 +3097,8 @@ fn fit_karakaplan_kutlu(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     let efficiency_summary = summarize_scores(&efficiency);
     let lr_stat_vs_ols = (2.0 * (opt.log_lik - ols_base.log_lik)).max(0.0);
     let k_p = theta.len() as f64;
+    let (wald_chi2, wald_df) = wald_joint_slopes(&kd.x, &beta, &vcov)?;
+    let wald_p_value = chi2_sf(wald_chi2, wald_df);
 
     Ok(PanelFit {
         model: spec.model,
@@ -2650,7 +3136,111 @@ fn fit_karakaplan_kutlu(spec: &PanelSpec) -> Result<PanelFit, SfError> {
         grad_inf_norm: opt.grad_inf_norm,
         iterations: opt.iterations,
         hessian_repaired,
+        vce: spec.vce,
+        wald_chi2,
+        wald_df,
+        wald_p_value,
+        n_singletons_dropped: prep.n_singletons_dropped,
     })
+}
+
+/// Pre-grouped panel evaluator caching panel offsets, quadrature nodes, and Halton QMC draws
+/// for repeated zero-setup log-likelihood and gradient evaluations.
+pub struct PanelEvaluator {
+    model: PanelModel,
+    prep: PreparedPanel,
+    gh_nodes: Vec<f64>,
+    gh_weights: Vec<f64>,
+    draws: Vec<f64>,
+    draws2: Vec<f64>,
+    n_draws: usize,
+}
+
+impl PanelEvaluator {
+    /// Prepares panel groups and QMC/quadrature draws once for repeated evaluation.
+    pub fn new(spec: &PanelSpec) -> Result<Self, SfError> {
+        let require_t2 = matches!(
+            spec.model,
+            PanelModel::TfeChenSchmidtWang2014
+                | PanelModel::TfeDummy
+                | PanelModel::KlhFourComponent
+        );
+        let prep = prepare_panel(spec, require_t2)?;
+        let (gh_nodes, gh_weights) = if spec.model == PanelModel::TfeChenSchmidtWang2014 {
+            gauss_hermite(25)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (draws, draws2, n_draws) = match spec.model {
+            PanelModel::TreHalton => {
+                let nd = spec.n_draws.max(20);
+                let d1 = halton_normal_draws(prep.n_panels, nd, 1, spec.halton_skip)?;
+                (d1, Vec::new(), nd)
+            }
+            PanelModel::KlhFourComponent => {
+                let nd = spec.n_draws.max(40);
+                let u = halton_uniform_draws(prep.n_panels, nd, 2, spec.halton_skip)?;
+                let mut z1 = Vec::with_capacity(prep.n_panels * nd);
+                let mut z2 = Vec::with_capacity(prep.n_panels * nd);
+                for idx in 0..(prep.n_panels * nd) {
+                    z1.push(inv_norm_cdf(u[2 * idx])?);
+                    z2.push(inv_norm_cdf(
+                        (0.5 + 0.5 * u[2 * idx + 1]).clamp(0.5 + 1e-12, 1.0 - 1e-12),
+                    )?);
+                }
+                (z1, z2, nd)
+            }
+            _ => (Vec::new(), Vec::new(), 0),
+        };
+        Ok(Self {
+            model: spec.model,
+            prep,
+            gh_nodes,
+            gh_weights,
+            draws,
+            draws2,
+            n_draws,
+        })
+    }
+
+    /// Evaluates `(log_lik, grad)` at `theta` reusing cached panel structures and draws.
+    pub fn eval_ll_grad(&self, theta: &[f64]) -> Result<(f64, Vec<f64>), SfError> {
+        if theta.iter().any(|v| !v.is_finite()) {
+            return Err(SfError::InvalidInput(
+                "theta contains non-finite values".into(),
+            ));
+        }
+        match self.model {
+            PanelModel::PittLeeHalfNormal => {
+                eval_bc92_pitt_lee_ll_grad(&self.prep, theta, false, false)
+            }
+            PanelModel::PittLeeTruncNormal => {
+                eval_bc92_pitt_lee_ll_grad(&self.prep, theta, true, false)
+            }
+            PanelModel::BatteseCoelli92 => {
+                eval_bc92_pitt_lee_ll_grad(&self.prep, theta, true, true)
+            }
+            PanelModel::BatteseCoelli92HalfNormal => {
+                eval_bc92_pitt_lee_ll_grad(&self.prep, theta, false, true)
+            }
+            PanelModel::TfeChenSchmidtWang2014 => {
+                eval_csw2014_ll_grad(&self.prep, theta, &self.gh_nodes, &self.gh_weights)
+            }
+            PanelModel::TfeDummy => {
+                let (ll, g, _) = eval_tfe_dummy_ll_grad(&self.prep, theta)?;
+                Ok((ll, g))
+            }
+            PanelModel::TreHalton => {
+                eval_tre_halton_ll_grad(&self.prep, theta, &self.draws, self.n_draws)
+            }
+            PanelModel::KlhFourComponent => {
+                eval_klh_joint_ll_grad(&self.prep, theta, &self.draws, &self.draws2, self.n_draws)
+            }
+            PanelModel::KarakaplanKutlu2017 => Err(SfError::InvalidInput(
+                "PanelEvaluator does not support KK17; use panel_loglik_and_grad".into(),
+            )),
+        }
+    }
 }
 
 /// Evaluates panel log-likelihood and analytical gradient at an arbitrary parameter vector `theta`
@@ -2673,6 +3263,10 @@ pub fn panel_loglik_and_grad(spec: &PanelSpec, theta: &[f64]) -> Result<(f64, Ve
         PanelModel::BatteseCoelli92 => {
             let prep = prepare_panel(spec, false)?;
             eval_bc92_pitt_lee_ll_grad(&prep, theta, true, true)
+        }
+        PanelModel::BatteseCoelli92HalfNormal => {
+            let prep = prepare_panel(spec, false)?;
+            eval_bc92_pitt_lee_ll_grad(&prep, theta, false, true)
         }
         PanelModel::TfeChenSchmidtWang2014 => {
             let prep = prepare_panel(spec, true)?;
@@ -2766,7 +3360,8 @@ pub fn fit_panel(spec: &PanelSpec) -> Result<PanelFit, SfError> {
     match spec.model {
         PanelModel::PittLeeHalfNormal
         | PanelModel::PittLeeTruncNormal
-        | PanelModel::BatteseCoelli92 => fit_pitt_lee_or_bc92(spec),
+        | PanelModel::BatteseCoelli92
+        | PanelModel::BatteseCoelli92HalfNormal => fit_pitt_lee_or_bc92(spec),
         PanelModel::TfeChenSchmidtWang2014 => fit_tfe_csw2014(spec),
         PanelModel::TfeDummy => fit_tfe_dummy(spec),
         PanelModel::TreHalton => fit_tre_halton(spec),

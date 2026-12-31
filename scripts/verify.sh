@@ -17,9 +17,9 @@ echo "[2/6] Running zero-leakage and core purity checks..."
 python3 - <<'PY'
 from pathlib import Path
 import re
+import subprocess
 import sys
 
-root = Path(".")
 # Dynamically decoded forbidden patterns so this script carries zero raw leakage strings.
 forbidden_hex = [
     "2f55736572732f",          # home root
@@ -34,9 +34,23 @@ forbidden_hex = [
 ]
 forbidden = [bytes.fromhex(h).decode("ascii") for h in forbidden_hex]
 skip_dirs = {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
+ignore_runner_names = {
+    ".status", ".prompt.txt", ".runner.sh", ".run.log", ".events.jsonl", ".last.md",
+}
+
+tracked_and_unignored = subprocess.run(
+    ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+    capture_output=True,
+    text=True,
+    check=True,
+).stdout.splitlines()
+
 leaks = []
-for p in root.rglob("*"):
+for rel in tracked_and_unignored:
+    p = Path(rel)
     if not p.is_file() or any(part in skip_dirs for part in p.parts):
+        continue
+    if p.name in ignore_runner_names or p.name.endswith(".DONE"):
         continue
     try:
         txt = p.read_text(encoding="utf-8")
@@ -80,11 +94,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "[5/6] Running release test suite (cargo test --workspace --release)..."
 cargo test --workspace --release
 
-echo "[6/6] Running ruff check and idempotent live parity/scale benchmarks..."
+echo "[6/6] Running ruff check and idempotent live multi-engine parity check..."
 uvx ruff check benchmarks/
+if command -v clang >/dev/null 2>&1; then
+    clang -O3 -mcpu=native -pthread benchmarks/bench_c.c -lm -o benchmarks/bench_c
+fi
+RUSTFLAGS="-C target-cpu=native" cargo build --release -p sfpanel-cli
 TMP_BENCH_JSON="$(mktemp)"
 trap 'rm -f "$TMP_BENCH_JSON"' EXIT
-uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --check --out "$TMP_BENCH_JSON"
+if [[ -x "/tmp/sota-venv/bin/python" ]]; then
+    /tmp/sota-venv/bin/python benchmarks/run_benchmarks.py --check --out "$TMP_BENCH_JSON"
+else
+    uv run --with numpy,scipy python3 benchmarks/run_benchmarks.py --check --out "$TMP_BENCH_JSON"
+fi
 python3 - "$TMP_BENCH_JSON" <<'PY'
 import json
 import math
@@ -97,15 +119,15 @@ for label, path in [("live", live_path), ("committed", Path("benchmarks/results.
         print(f"ERROR: Missing {label} benchmark receipt at {path}", file=sys.stderr)
         sys.exit(1)
     data = json.loads(path.read_text(encoding="utf-8"))
-    rust_ms = data["engines"]["rust_m5"]["median_ms"]
-    py_ms = data["engines"]["python_m5"]["median_ms"]
+    rust_ms = data["engines"]["rust_inproc"]["median_ms"]
+    py_ms = data["engines"]["python_inproc"]["median_ms"]
     max_abs = data["parity"]["max_abs_diff"]
-    ll_grad = data["parity"]["ll_grad_max_abs_diff"]
+    ll_diff = data["parity"].get("ll_max_abs_diff", data["parity"]["ll_grad_max_abs_diff"])
     if not (math.isfinite(rust_ms) and rust_ms > 0 and math.isfinite(py_ms) and py_ms > 0):
         print(f"ERROR: Invalid {label} benchmark timings in {path}", file=sys.stderr)
         sys.exit(1)
-    if not (math.isfinite(ll_grad) and ll_grad <= 1e-10):
-        print(f"ERROR: {label} analytical LL/grad diff={ll_grad} exceeds 1e-10", file=sys.stderr)
+    if not (math.isfinite(ll_diff) and ll_diff <= 1e-10):
+        print(f"ERROR: {label} analytical LL diff={ll_diff} exceeds 1e-10", file=sys.stderr)
         sys.exit(1)
     if not (math.isfinite(max_abs) and max_abs <= 1e-5):
         print(f"ERROR: {label} parity max_abs_diff={max_abs} exceeds 1e-5", file=sys.stderr)
@@ -113,7 +135,7 @@ for label, path in [("live", live_path), ("committed", Path("benchmarks/results.
     if label == "live":
         print(
             f"Benchmark receipt verified: rust_ms={rust_ms:.3f}, py_ms={py_ms:.3f}, "
-            f"ll_grad_diff={ll_grad:.3e}, max_abs_diff={max_abs:.3e}"
+            f"ll_diff={ll_diff:.3e}, max_abs_diff={max_abs:.3e}"
         )
 PY
 

@@ -4,7 +4,8 @@ use crate::error::SfError;
 use crate::linalg::DenseMatrix;
 
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-const LN_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
+const SQRT_2_OVER_PI: f64 = 0.797_884_560_802_865_4;
+const INV_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 /// Standard normal probability density function `phi(x)`.
 #[inline]
@@ -131,16 +132,16 @@ fn asymptotic_mills_rem(x: f64) -> f64 {
 /// Log of standard normal CDF `ln(Phi(x))` without underflow in extreme left tails.
 #[inline]
 pub fn log_norm_cdf(x: f64) -> f64 {
-    if x > 8.5 {
-        // Phi(x) = 1 - Phi(-x); use ln_1p for near-1 values
-        let tail = norm_cdf(-x);
-        (-tail).ln_1p()
-    } else if x >= -26.0 {
-        norm_cdf(x).ln()
-    } else {
-        let r = asymptotic_mills_rem(x);
-        -0.5 * x * x - LN_SQRT_2PI - (-x).ln() + (-r).ln_1p()
+    if !x.is_finite() {
+        return if x.is_nan() {
+            f64::NAN
+        } else if x.is_sign_positive() {
+            0.0
+        } else {
+            f64::NEG_INFINITY
+        };
     }
+    log_phi_and_mills(x).0
 }
 
 /// Inverse Mills ratio `lambda(x) = phi(x) / Phi(x)` and its first two derivatives
@@ -171,10 +172,117 @@ pub fn inv_mills_with_derivs(x: f64) -> (f64, f64, f64) {
     (lam, d1, d2)
 }
 
+/// Scaled complementary error function `erfcx(t) = exp(t^2) * erfc(t)` for `t >= 0.46875`
+/// using Cody (1969) rational Chebyshev approximations (~1e-15 relative accuracy, ZERO `exp` calls).
+#[inline(always)]
+fn erfcx_pos_ge(t: f64) -> f64 {
+    if t < 4.0 {
+        const C: [f64; 9] = [
+            5.641_884_969_886_701e-1,
+            8.883_149_794_388_375,
+            6.611_919_063_714_163e1,
+            2.986_351_381_974_001e2,
+            8.819_522_212_417_69e2,
+            1.712_047_612_634_070_6e3,
+            2.051_078_377_826_071_5e3,
+            1.230_339_354_797_997_2e3,
+            2.153_115_354_744_038_5e-8,
+        ];
+        const D: [f64; 8] = [
+            1.574_492_611_070_983_5e1,
+            1.176_939_508_913_125e2,
+            5.371_811_018_620_099e2,
+            1.621_389_574_566_690_2e3,
+            3.290_799_235_733_459_6e3,
+            4.362_619_090_143_247e3,
+            3.439_367_674_143_721_6e3,
+            1.230_339_354_803_749_4e3,
+        ];
+        let num = (((((((C[8] * t + C[0]) * t + C[1]) * t + C[2]) * t + C[3]) * t + C[4]) * t
+            + C[5])
+            * t
+            + C[6])
+            * t
+            + C[7];
+        let den = (((((((t + D[0]) * t + D[1]) * t + D[2]) * t + D[3]) * t + D[4]) * t + D[5]) * t
+            + D[6])
+            * t
+            + D[7];
+        num / den
+    } else {
+        const P: [f64; 6] = [
+            3.053_266_349_612_323_4e-1,
+            3.603_448_999_498_044_4e-1,
+            1.257_817_261_112_292_5e-1,
+            1.608_378_514_874_228e-2,
+            6.587_491_615_298_378e-4,
+            1.631_538_713_730_209_8e-2,
+        ];
+        const Q: [f64; 5] = [
+            2.568_520_192_289_822,
+            1.872_952_849_923_460_5,
+            5.279_051_029_514_285e-1,
+            6.051_834_131_244_132e-2,
+            2.335_204_976_268_691_9e-3,
+        ];
+        let z = 1.0 / (t * t);
+        let num = ((((P[5] * z + P[0]) * z + P[1]) * z + P[2]) * z + P[3]) * z + P[4];
+        let den = ((((z + Q[0]) * z + Q[1]) * z + Q[2]) * z + Q[3]) * z + Q[4];
+        (INV_SQRT_2PI * SQRT_2 - z * num / den) / t
+    }
+}
+
+/// Fused computation of `(ln(Phi(x)), phi(x) / Phi(x))` using scaled `erfcx` cancellation:
+/// - Left tail (`x <= -0.663`): ZERO `exp()` calls (`exp(-x^2/2)` cancels analytically).
+/// - Center & right tail: at most ONE `exp()` call.
+#[inline(always)]
+pub fn log_phi_and_mills(x: f64) -> (f64, f64) {
+    let t = x.abs() * INV_SQRT_2;
+    if t >= 0.46875 {
+        let ex = erfcx_pos_ge(t);
+        if x < 0.0 {
+            let lp = -LN_2 - 0.5 * x * x + ex.ln();
+            let mills = SQRT_2_OVER_PI / ex;
+            (lp, mills)
+        } else {
+            let e_neg = (-0.5 * x * x).exp();
+            let tail = 0.5 * e_neg * ex;
+            let lp = (-tail).ln_1p();
+            let mills = (INV_SQRT_2PI * e_neg) / (1.0 - tail);
+            (lp, mills)
+        }
+    } else {
+        const A: [f64; 5] = [
+            3.161_123_743_870_565_5,
+            1.138_641_541_510_501_6e2,
+            3.774_852_376_853_02e2,
+            3.209_377_589_138_469_5e3,
+            1.857_777_061_846_031_5e-1,
+        ];
+        const B: [f64; 4] = [
+            2.360_129_095_234_412_1e1,
+            2.440_246_379_344_441_7e2,
+            1.282_616_526_077_372_3e3,
+            2.844_236_833_439_171e3,
+        ];
+        let z = t * t;
+        let num = (((A[4] * z + A[0]) * z + A[1]) * z + A[2]) * z + A[3];
+        let den = (((z + B[0]) * z + B[1]) * z + B[2]) * z + B[3];
+        let erf_val = t * (num / den);
+        let p = if x >= 0.0 {
+            0.5 + 0.5 * erf_val
+        } else {
+            0.5 - 0.5 * erf_val
+        };
+        let mills = (INV_SQRT_2PI * (-0.5 * x * x).exp()) / p;
+        (p.ln(), mills)
+    }
+}
+
 /// Inverse Mills ratio `phi(x) / Phi(x)`.
 #[inline]
 pub fn inv_mills(x: f64) -> f64 {
-    inv_mills_with_derivs(x).0
+    log_phi_and_mills(x).1
 }
 
 /// Standard normal quantile `Phi^-1(p)` for `0 < p < 1` (Acklam + Halley refinement).

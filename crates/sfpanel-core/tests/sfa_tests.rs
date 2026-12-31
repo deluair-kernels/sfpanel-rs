@@ -973,3 +973,209 @@ fn test_bounded_minimize_lbfgs_d40() {
         );
     }
 }
+
+#[test]
+fn test_csv_real_world_missing_collinear_vce_and_real_empirical_data() {
+    use sfpanel_core::{
+        log_phi_and_mills, matrix_from_columns, CsvMissingPolicy, CsvTable, VceType,
+    };
+
+    // 1. Fused log_phi_and_mills matches separate log_norm_cdf & inv_mills across extreme tails
+    for &x in &[-40.0, -25.1, -24.9, -10.0, -1.5, 0.0, 2.5, 8.6, 20.0] {
+        let (lp, m) = log_phi_and_mills(x);
+        assert!((lp - sfpanel_core::log_norm_cdf(x)).abs() < 1e-13);
+        assert!((m - sfpanel_core::inv_mills(x)).abs() < 1e-13);
+    }
+
+    // 2. Quoted CSV with string labels, missing values, ln() transform, and rank deficiency
+    let raw_csv = "name,state,y,x1,x2\n\
+        \"Alpha, Inc\",NY,100.0,2.0,4.0\n\
+        \"Beta Corp\",NY,150.0,3.0,6.0\n\
+        \"Missing Row\",CA,NA,4.0,8.0\n\
+        \"Gamma LLC\",CA,210.0,5.0,10.0\n\
+        \"Delta Co\",TX,270.0,6.0,12.0\n\
+        \"Epsilon\",TX,330.0,7.0,14.0\n\
+        \"Zeta\",WA,410.0,8.0,16.0\n\
+        \"Eta\",WA,500.0,9.0,18.0\n";
+    let tbl = CsvTable::parse_str(raw_csv).expect("parse quoted csv");
+    let ext = tbl
+        .extract_numeric(
+            &["ln(y)".into(), "x1".into(), "x2".into()],
+            CsvMissingPolicy::DropRow,
+        )
+        .expect("extract numeric");
+    assert_eq!(ext.n_dropped_missing, 1);
+    assert_eq!(ext.kept_rows.len(), 7);
+    let state_ids = tbl
+        .extract_ids("state", &ext.kept_rows)
+        .expect("extract string cluster ids");
+    assert_eq!(state_ids.len(), 7);
+
+    // x2 = 2 * x1 -> collinear! drop_collinear should drop column 2 cleanly.
+    let x_collinear = matrix_from_columns(&[&ext.columns[1], &ext.columns[2]], true).expect("mat");
+    let mut spec_col = CrossSectionSpec::new(
+        ext.columns[0].clone(),
+        x_collinear,
+        FrontierType::Production,
+        CrossSectionDist::HalfNormal,
+    );
+    spec_col.drop_collinear = true;
+    spec_col.vce = VceType::Cluster;
+    spec_col.clusters = Some(state_ids);
+    let fit_col = fit_cross_section(&spec_col).expect("fit with collinear drop");
+    assert_eq!(fit_col.dropped_x_cols.len(), 1);
+    assert_eq!(fit_col.beta.len(), 2);
+
+    // 3. Real CMS HCRIS FY 2024 Hospital Cost Frontier (Exponential, OIM/OPG/Robust/Cluster)
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root")
+        .to_path_buf();
+    let cms_path = repo_root.join("data/cms_hcris_fy2024_sth.csv");
+    let cms = CsvTable::from_path(&cms_path).expect("load cms csv");
+    let cols: Vec<String> = vec![
+        "ln(total_costs)".into(),
+        "ln(discharges)".into(),
+        "ln(outpatient_charges)".into(),
+        "ln(beds)".into(),
+        "ln(wage_fte)".into(),
+    ];
+    let cms_ext = cms
+        .extract_numeric(&cols, CsvMissingPolicy::Error)
+        .expect("cms extract");
+    assert_eq!(cms_ext.kept_rows.len(), 2977);
+    let x_cms = matrix_from_columns(
+        &[
+            &cms_ext.columns[1],
+            &cms_ext.columns[2],
+            &cms_ext.columns[3],
+            &cms_ext.columns[4],
+        ],
+        true,
+    )
+    .expect("x_cms");
+    let clusters_cms = cms
+        .extract_ids("cluster_id", &cms_ext.kept_rows)
+        .expect("cluster_id");
+
+    // Exact StataNow 19.5 SE (set type double) reference values:
+    // LL = -1391.030102761238595, beta_disch = 0.3764459, se_oim = 0.0169585, se_robust = 0.0239269
+    for (vce, expected_se_disch) in [
+        (VceType::Oim, 0.0169585),
+        (VceType::Opg, 0.0127368),
+        (VceType::Robust, 0.0239269),
+        (VceType::Cluster, 0.0446189),
+    ] {
+        let mut sp = CrossSectionSpec::new(
+            cms_ext.columns[0].clone(),
+            x_cms.clone(),
+            FrontierType::Cost,
+            CrossSectionDist::Exponential,
+        );
+        sp.vce = vce;
+        if vce == VceType::Cluster {
+            sp.clusters = Some(clusters_cms.clone());
+        }
+        let fit = fit_cross_section(&sp).expect("cms fit");
+        assert!(fit.converged);
+        assert!(
+            (fit.log_lik - (-1_391.030_102_761_238_6)).abs() < 1e-9,
+            "LL mismatch: {}",
+            fit.log_lik
+        );
+        assert!((fit.beta[1] - 0.3764459).abs() < 1e-6);
+        assert!(
+            (fit.beta_se[1] - expected_se_disch).abs() < 1e-5,
+            "VCE {:?} SE mismatch: {} vs {expected_se_disch}",
+            vce,
+            fit.beta_se[1]
+        );
+        assert!(fit.efficiency_summary.p10_bc88_eff <= fit.efficiency_summary.median_bc88_eff);
+        assert!(fit.efficiency_summary.median_bc88_eff <= fit.efficiency_summary.p90_bc88_eff);
+    }
+
+    // 4. Real Chilean Manufacturing Panel (Pitt-Lee TN exact Stata xtfrontier,ti parity + CSW2014 drop_singletons + BC92 HN)
+    let chil_path = repo_root.join("data/chilean.csv");
+    let chil = CsvTable::from_path(&chil_path).expect("load chilean csv");
+    let c_ext = chil
+        .extract_numeric(
+            &[
+                "timevar".into(),
+                "Y".into(),
+                "sX".into(),
+                "fX1".into(),
+                "fX2".into(),
+                "pX".into(),
+            ],
+            CsvMissingPolicy::Error,
+        )
+        .expect("chilean extract");
+    let c_ids = chil
+        .extract_ids("idvar", &c_ext.kept_rows)
+        .expect("chilean ids");
+    let x_chil_const = matrix_from_columns(
+        &[
+            &c_ext.columns[2],
+            &c_ext.columns[3],
+            &c_ext.columns[4],
+            &c_ext.columns[5],
+        ],
+        true,
+    )
+    .expect("x_chil_const");
+    let x_chil_no_const = matrix_from_columns(
+        &[
+            &c_ext.columns[2],
+            &c_ext.columns[3],
+            &c_ext.columns[4],
+            &c_ext.columns[5],
+        ],
+        false,
+    )
+    .expect("x_chil_no_const");
+
+    let mut sp_pl = PanelSpec::new(
+        c_ext.columns[1].clone(),
+        x_chil_const.clone(),
+        c_ids.clone(),
+        c_ext.columns[0].clone(),
+        FrontierType::Production,
+        PanelModel::PittLeeTruncNormal,
+    );
+    sp_pl.vce = VceType::Robust;
+    let fit_pl = fit_panel(&sp_pl).expect("chilean pitt_lee_tn");
+    assert!(fit_pl.converged);
+    assert!(
+        (fit_pl.log_lik - (-1_253.487_534_506_178_5)).abs() < 1e-6,
+        "Chilean PL-TN LL mismatch: {}",
+        fit_pl.log_lik
+    );
+
+    let sp_bc_hn = PanelSpec::new(
+        c_ext.columns[1].clone(),
+        x_chil_const,
+        c_ids.clone(),
+        c_ext.columns[0].clone(),
+        FrontierType::Production,
+        PanelModel::BatteseCoelli92HalfNormal,
+    );
+    let fit_bc_hn = fit_panel(&sp_bc_hn).expect("chilean bc92_hn");
+    assert!(fit_bc_hn.converged);
+    assert!(fit_bc_hn.eta.is_some());
+
+    let mut sp_csw = PanelSpec::new(
+        c_ext.columns[1].clone(),
+        x_chil_no_const,
+        c_ids,
+        c_ext.columns[0].clone(),
+        FrontierType::Production,
+        PanelModel::TfeChenSchmidtWang2014,
+    );
+    sp_csw.drop_singletons = true;
+    let fit_csw = fit_panel(&sp_csw).expect("chilean csw2014");
+    assert!(fit_csw.converged);
+    assert_eq!(fit_csw.n_singletons_dropped, 91);
+    assert_eq!(fit_csw.n_panels, 406);
+    assert_eq!(fit_csw.n_obs, 2453);
+}

@@ -532,6 +532,8 @@ pub struct OlsFit {
     pub sigma2: f64,
     /// Gaussian OLS log-likelihood at MLE `sigma2_mle = rss / n`.
     pub log_lik: f64,
+    /// OLS covariance matrix `sigma2 * (X^T X)^-1` (useful as inverse-Hessian preconditioner).
+    pub vcov: DenseMatrix,
 }
 
 /// Fits Ordinary Least Squares via QR / normal equations with Cholesky fallback.
@@ -649,13 +651,18 @@ pub fn ols_fit(x: &DenseMatrix, y: &[f64]) -> Result<OlsFit, SfError> {
         }
     }
     let mut se = vec![0.0; k];
-    for (i, sei) in se.iter_mut().enumerate() {
-        let mut var_ii = 0.0;
-        for c in i..k {
-            let v = r_inv.get(i, c);
-            var_ii += v * v;
+    let mut vcov = DenseMatrix::zeros(k, k);
+    for (i, sei) in se.iter_mut().enumerate().take(k) {
+        for j in i..k {
+            let mut sum = 0.0;
+            for c in j..k {
+                sum += r_inv.get(i, c) * r_inv.get(j, c);
+            }
+            let cov_ij = sigma2 * sum;
+            vcov.set(i, j, cov_ij);
+            vcov.set(j, i, cov_ij);
         }
-        *sei = (sigma2 * var_ii).sqrt();
+        *sei = vcov.get(i, i).max(0.0).sqrt();
     }
 
     Ok(OlsFit {
@@ -665,6 +672,7 @@ pub fn ols_fit(x: &DenseMatrix, y: &[f64]) -> Result<OlsFit, SfError> {
         rss,
         sigma2,
         log_lik,
+        vcov,
     })
 }
 
@@ -699,4 +707,184 @@ pub fn multi_ols_fit(
         resid.data[i] = y.data[i] - pred.data[i];
     }
     Ok((pi, resid))
+}
+
+/// Column-pivoted Householder QR rank detection for a design matrix `X` (`n x k`).
+/// Returns `(reduced_matrix, kept_col_indices, dropped_col_indices)` preserving original order
+/// of linearly independent columns while dropping exact or near-collinear columns.
+pub fn pivoted_qr_reduce(
+    x: &DenseMatrix,
+    rel_tol: f64,
+) -> Result<(DenseMatrix, Vec<usize>, Vec<usize>), SfError> {
+    let n = x.rows;
+    let k = x.cols;
+    if n == 0 || k == 0 {
+        return Err(SfError::InvalidInput(
+            "pivoted_qr_reduce requires non-empty matrix".to_string(),
+        ));
+    }
+    let mut a = x.clone();
+    let mut perm: Vec<usize> = (0..k).collect();
+    let mut col_norms_sq = vec![0.0; k];
+    for (c, norm_slot) in col_norms_sq.iter_mut().enumerate().take(k) {
+        let mut s = 0.0;
+        for r in 0..n {
+            let v = a.get(r, c);
+            s += v * v;
+        }
+        *norm_slot = s;
+    }
+
+    let max_steps = n.min(k);
+    let mut r_diag = vec![0.0; max_steps];
+    for step in 0..max_steps {
+        // Choose pivot column with largest remaining norm squared
+        let mut piv = step;
+        let mut best_norm = col_norms_sq[step];
+        for (c, &cn) in col_norms_sq.iter().enumerate().take(k).skip(step + 1) {
+            if cn > best_norm {
+                best_norm = cn;
+                piv = c;
+            }
+        }
+        if piv != step {
+            perm.swap(step, piv);
+            col_norms_sq.swap(step, piv);
+            for r in 0..n {
+                let tmp = a.get(r, step);
+                a.set(r, step, a.get(r, piv));
+                a.set(r, piv, tmp);
+            }
+        }
+
+        let mut norm_sq = 0.0;
+        for r in step..n {
+            let v = a.get(r, step);
+            norm_sq += v * v;
+        }
+        let norm = norm_sq.sqrt();
+        r_diag[step] = norm;
+        if !norm.is_finite() || norm <= 1e-15 {
+            break;
+        }
+
+        let x0 = a.get(step, step);
+        let alpha = if x0 >= 0.0 { -norm } else { norm };
+        let v0 = x0 - alpha;
+        let mut v_norm_sq = v0 * v0;
+        for r in (step + 1)..n {
+            let v = a.get(r, step);
+            v_norm_sq += v * v;
+        }
+        if v_norm_sq <= 1e-30 {
+            a.set(step, step, alpha);
+            for r in (step + 1)..n {
+                a.set(r, step, 0.0);
+            }
+            continue;
+        }
+        let inv_v = 2.0 / v_norm_sq;
+        for (c, norm_slot) in col_norms_sq.iter_mut().enumerate().take(k).skip(step + 1) {
+            let mut dot = v0 * a.get(step, c);
+            for r in (step + 1)..n {
+                dot += a.get(r, step) * a.get(r, c);
+            }
+            let scale = inv_v * dot;
+            a.set(step, c, a.get(step, c) - scale * v0);
+            for r in (step + 1)..n {
+                let upd = a.get(r, c) - scale * a.get(r, step);
+                a.set(r, c, upd);
+            }
+            // Recompute trailing column norm squared accurately to avoid cancellation
+            let mut ns = 0.0;
+            for r in (step + 1)..n {
+                let v = a.get(r, c);
+                ns += v * v;
+            }
+            *norm_slot = ns;
+        }
+        a.set(step, step, alpha);
+        for r in (step + 1)..n {
+            a.set(r, step, 0.0);
+        }
+    }
+
+    let r0 = r_diag.first().copied().unwrap_or(0.0);
+    let thresh = (rel_tol.max(1e-12) * r0 * (n.max(k) as f64).sqrt()).max(1e-12);
+    let mut rank = 0usize;
+    for &d_val in &r_diag {
+        if d_val > thresh {
+            rank += 1;
+        } else {
+            break;
+        }
+    }
+    if rank == 0 {
+        return Err(SfError::SingularMatrix(
+            "design matrix has numerical rank zero".to_string(),
+        ));
+    }
+
+    let mut kept: Vec<usize> = perm[..rank].to_vec();
+    kept.sort_unstable();
+    let mut dropped: Vec<usize> = perm[rank..].to_vec();
+    dropped.sort_unstable();
+
+    if dropped.is_empty() {
+        return Ok((x.clone(), kept, dropped));
+    }
+    let mut reduced = DenseMatrix::zeros(n, kept.len());
+    for (new_c, &old_c) in kept.iter().enumerate() {
+        for r in 0..n {
+            reduced.set(r, new_c, x.get(r, old_c));
+        }
+    }
+    Ok((reduced, kept, dropped))
+}
+
+/// Computes the symmetric sandwich matrix `bread * meat * bread^T` for Huber-White / CRV1 VCE.
+pub fn sandwich_vcov(bread: &DenseMatrix, meat: &DenseMatrix) -> Result<DenseMatrix, SfError> {
+    let bm = bread.matmul(meat)?;
+    let mut v = bm.matmul(&bread.transpose())?;
+    v.symmetrize()?;
+    Ok(v)
+}
+
+/// Computes Wald chi-squared test `H0: beta_sub = 0` for non-intercept frontier slopes.
+/// Returns `(wald_chi2, df)`.
+pub fn wald_joint_slopes(
+    x: &DenseMatrix,
+    beta: &[f64],
+    vcov: &DenseMatrix,
+) -> Result<(f64, usize), SfError> {
+    let k = beta.len();
+    let mut slope_idx = Vec::with_capacity(k);
+    for c in 0..k {
+        let first = x.get(0, c);
+        let is_const = (1..x.rows).all(|r| (x.get(r, c) - first).abs() < 1e-12);
+        if !is_const {
+            slope_idx.push(c);
+        }
+    }
+    let df = slope_idx.len();
+    if df == 0 {
+        return Ok((0.0, 0));
+    }
+    let mut b_sub = Vec::with_capacity(df);
+    let mut v_sub = DenseMatrix::zeros(df, df);
+    for (r, &ir) in slope_idx.iter().enumerate() {
+        b_sub.push(beta[ir]);
+        for (c, &ic) in slope_idx.iter().enumerate() {
+            v_sub.set(r, c, vcov.get(ir, ic));
+        }
+    }
+    let (v_inv, _) = v_sub.robust_spd_inv()?;
+    let tmp = v_inv.matvec(&b_sub)?;
+    let stat = b_sub
+        .iter()
+        .zip(tmp.iter())
+        .map(|(a, b)| a * b)
+        .sum::<f64>()
+        .max(0.0);
+    Ok((stat, df))
 }

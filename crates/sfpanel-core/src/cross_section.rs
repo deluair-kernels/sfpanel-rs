@@ -2,15 +2,15 @@ use std::f64::consts::PI;
 use std::thread;
 
 use crate::dist::{
-    inv_mills_with_derivs, log_norm_cdf, mixed_chi2_p_value, ols_skewness_diagnostics,
-    two_sided_norm_p, SkewnessDiagnostics,
+    chi2_sf, inv_mills_with_derivs, log_phi_and_mills, mixed_chi2_p_value,
+    ols_skewness_diagnostics, two_sided_norm_p, SkewnessDiagnostics,
 };
 use crate::efficiency::{
     score_from_cond_trunc_norm, summarize_scores, EfficiencyScore, EfficiencySummary,
 };
 use crate::error::SfError;
-use crate::linalg::{ols_fit, DenseMatrix};
-use crate::optim::{hessian_covariance, multi_start_maximize, OptimOptions};
+use crate::linalg::{ols_fit, pivoted_qr_reduce, wald_joint_slopes, DenseMatrix};
+use crate::optim::{apply_vce, hessian_covariance, multi_start_maximize, OptimOptions, VceType};
 
 /// Production (`y = x'b + v - u`) vs Cost (`y = x'b + v + u`) frontier specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +92,12 @@ pub struct CrossSectionSpec {
     pub z_u_names: Option<Vec<String>>,
     /// Optional covariate names for `W_v`.
     pub w_v_names: Option<Vec<String>>,
+    /// Variance-covariance estimator (`Oim`, `Opg`, `Robust`, or `Cluster`).
+    pub vce: VceType,
+    /// Optional cluster identifiers (length `N`) when `vce == VceType::Cluster`.
+    pub clusters: Option<Vec<usize>>,
+    /// If `true`, automatically drops rank-deficient columns of `X` via pivoted QR before fitting.
+    pub drop_collinear: bool,
     /// Optional optimizer overrides.
     pub optim: OptimOptions,
 }
@@ -117,6 +123,9 @@ impl CrossSectionSpec {
             z_mu_names: None,
             z_u_names: None,
             w_v_names: None,
+            vce: VceType::Oim,
+            clusters: None,
+            drop_collinear: false,
             optim: OptimOptions::default(),
         }
     }
@@ -218,6 +227,16 @@ pub struct CrossSectionFit {
     pub iterations: usize,
     /// Whether Hessian covariance required eigenvalue floor clamping.
     pub hessian_repaired: bool,
+    /// Variance-covariance estimator used for standard errors and Wald test.
+    pub vce: VceType,
+    /// Joint Wald chi-squared statistic testing all non-intercept frontier slopes equal zero.
+    pub wald_chi2: f64,
+    /// Degrees of freedom for `wald_chi2`.
+    pub wald_df: usize,
+    /// P-value for `wald_chi2`.
+    pub wald_p_value: f64,
+    /// Original 0-based `X` column indices dropped for rank deficiency (empty if full rank).
+    pub dropped_x_cols: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +246,8 @@ struct PreparedCrossSection {
     p_mu: usize,
     p_u: usize,
     p_v: usize,
+    homosk_u: bool,
+    homosk_v: bool,
     s: f64,
     dist: CrossSectionDist,
     y: Vec<f64>,
@@ -234,6 +255,7 @@ struct PreparedCrossSection {
     z_mu: DenseMatrix,
     z_u: DenseMatrix,
     w_v: DenseMatrix,
+    dropped_x_cols: Vec<usize>,
 }
 
 fn validate_design(
@@ -257,6 +279,30 @@ fn validate_design(
             Ok(m.clone())
         }
         None => Ok(DenseMatrix::from_vec(n, 1, vec![1.0; n])?),
+    }
+}
+
+/// Pre-validated cross-sectional evaluator holding prepared matrices for repeated
+/// zero-allocation log-likelihood and gradient evaluations.
+pub struct CrossSectionEvaluator {
+    prep: PreparedCrossSection,
+}
+
+impl CrossSectionEvaluator {
+    /// Prepares a cross-sectional specification once for repeated evaluation.
+    pub fn new(spec: &CrossSectionSpec) -> Result<Self, SfError> {
+        Ok(Self {
+            prep: prepare_cross_section(spec)?,
+        })
+    }
+
+    /// Evaluates `(log_lik, grad)` at `theta` without re-cloning design matrices.
+    pub fn eval_ll_grad(&self, theta: &[f64]) -> Result<(f64, Vec<f64>), SfError> {
+        let d = self.prep.k_x + self.prep.p_mu + self.prep.p_u + self.prep.p_v;
+        if theta.len() != d || theta.iter().any(|v| !v.is_finite()) {
+            return Err(SfError::InvalidInput("invalid theta vector".into()));
+        }
+        eval_prepared_ll_grad(&self.prep, theta)
     }
 }
 
@@ -306,25 +352,36 @@ fn prepare_cross_section(spec: &CrossSectionSpec) -> Result<PreparedCrossSection
             spec.alpha
         )));
     }
+    let (x_mat, dropped_x_cols) = if spec.drop_collinear {
+        let (red, _kept, dropped) = pivoted_qr_reduce(&spec.x, 1e-10)?;
+        (red, dropped)
+    } else {
+        (spec.x.clone(), Vec::new())
+    };
     let z_mu = match spec.dist {
         CrossSectionDist::TruncatedNormal => validate_design(spec.z_mu.as_ref(), n, "z_mu")?,
         CrossSectionDist::HalfNormal | CrossSectionDist::Exponential => DenseMatrix::zeros(n, 0),
     };
     let z_u = validate_design(spec.z_u.as_ref(), n, "z_u")?;
     let w_v = validate_design(spec.w_v.as_ref(), n, "w_v")?;
+    let homosk_u = z_u.cols == 1 && z_u.data.iter().all(|&v| (v - 1.0).abs() < 1e-15);
+    let homosk_v = w_v.cols == 1 && w_v.data.iter().all(|&v| (v - 1.0).abs() < 1e-15);
     Ok(PreparedCrossSection {
         n,
-        k_x: spec.x.cols,
+        k_x: x_mat.cols,
         p_mu: z_mu.cols,
         p_u: z_u.cols,
         p_v: w_v.cols,
+        homosk_u,
+        homosk_v,
         s: spec.frontier.sign(),
         dist: spec.dist,
         y: spec.y.clone(),
-        x: spec.x.clone(),
+        x: x_mat,
         z_mu,
         z_u,
         w_v,
+        dropped_x_cols,
     })
 }
 
@@ -351,6 +408,139 @@ fn eval_slice_ll_grad(
     let ln_2pi = (2.0 * PI).ln();
     let s = prep.s;
 
+    // Hoist scalar variance terms outside the observation loop when homoskedastic.
+    let homosk_both = prep.homosk_u && prep.homosk_v;
+    let (h_su2, h_sv2, h_su, h_sv, _h_s2, h_sig, h_lam, h_ln_s2, h_inv_s2, h_inv_s2_sq) =
+        if homosk_both {
+            let tu = gamma[0];
+            let tv = omega[0];
+            if tu.abs() > 60.0 || tv.abs() > 60.0 {
+                return Err(SfError::NumericalError(
+                    "variance log-scale exceeded +-60".to_string(),
+                ));
+            }
+            let su2 = tu.exp();
+            let sv2 = tv.exp();
+            let su = su2.sqrt();
+            let sv = sv2.sqrt();
+            let s2 = su2 + sv2;
+            let sig = s2.sqrt();
+            let inv_s2 = 1.0 / s2;
+            (
+                su2,
+                sv2,
+                su,
+                sv,
+                s2,
+                sig,
+                su / sv,
+                s2.ln(),
+                inv_s2,
+                inv_s2 * inv_s2,
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+    // Fast path for homoskedastic HalfNormal & Exponential (avoids per-obs exp/sqrt/ln)
+    if homosk_both && prep.dist == CrossSectionDist::HalfNormal {
+        let c_const = -0.5 * ln_pi_over_2 - 0.5 * h_ln_s2;
+        let c_a = -s * h_lam / h_sig;
+        let c_de = s * h_lam / h_sig;
+        let c_tu_0 = -0.5 * h_su2 * h_inv_s2;
+        let c_tu_m = 0.5 * h_sv2 * h_inv_s2;
+        let c_tu_e2 = 0.5 * h_su2 * h_inv_s2_sq;
+        let c_tv_0 = -0.5 * h_sv2 * h_inv_s2;
+        let c_tv_m = -0.5 * (h_su2 + 2.0 * h_sv2) * h_inv_s2;
+        let c_tv_e2 = 0.5 * h_sv2 * h_inv_s2_sq;
+        let mut g_tu = 0.0;
+        let mut g_tv = 0.0;
+
+        for i in start..end {
+            let x_row = prep.x.row(i);
+            let mut xb = 0.0;
+            for j in 0..k_x {
+                xb += x_row[j] * beta[j];
+            }
+            let e = prep.y[i] - xb;
+            let a = c_a * e;
+            let (lp_a, m_a) = log_phi_and_mills(a);
+            let e2 = e * e;
+            let li = c_const + lp_a - 0.5 * e2 * h_inv_s2;
+            if !li.is_finite() {
+                return Err(SfError::NumericalError(
+                    "non-finite cross-section log-likelihood contribution".to_string(),
+                ));
+            }
+            ll += li;
+            let d_e = -m_a * c_de - e * h_inv_s2;
+            for j in 0..k_x {
+                grad[j] -= d_e * x_row[j];
+            }
+            let ma_a = m_a * a;
+            g_tu += c_tu_0 + ma_a * c_tu_m + e2 * c_tu_e2;
+            g_tv += c_tv_0 + ma_a * c_tv_m + e2 * c_tv_e2;
+        }
+        grad[k_x] = g_tu;
+        grad[k_x + 1] = g_tv;
+        return Ok((ll, grad));
+    }
+
+    if homosk_both && prep.dist == CrossSectionDist::Exponential {
+        let inv_su = 1.0 / h_su;
+        let inv_sv = 1.0 / h_sv;
+        let sv_over_su = h_sv * inv_su;
+        let sv2_over_su2 = h_sv2 / h_su2;
+        let c_const = -h_su.ln() + 0.5 * sv2_over_su2;
+        let s_inv_su = s * inv_su;
+        let s_inv_sv = s * inv_sv;
+        let mut g_tu = 0.0;
+        let mut g_tv = 0.0;
+
+        for i in start..end {
+            let x_row = prep.x.row(i);
+            let mut xb = 0.0;
+            for j in 0..k_x {
+                xb += x_row[j] * beta[j];
+            }
+            let e = prep.y[i] - xb;
+            let se_inv_sv = s_inv_sv * e;
+            let se_inv_su = s_inv_su * e;
+            let a = -se_inv_sv - sv_over_su;
+            let (lp_a, m_a) = log_phi_and_mills(a);
+            let li = c_const + se_inv_su + lp_a;
+            if !li.is_finite() {
+                return Err(SfError::NumericalError(
+                    "non-finite cross-section log-likelihood contribution".to_string(),
+                ));
+            }
+            ll += li;
+            let d_e = s_inv_su - m_a * s_inv_sv;
+            for j in 0..k_x {
+                grad[j] -= d_e * x_row[j];
+            }
+            g_tu += -0.5 - 0.5 * sv2_over_su2 - 0.5 * se_inv_su + 0.5 * m_a * sv_over_su;
+            g_tv += 0.5 * sv2_over_su2 + 0.5 * m_a * (se_inv_sv - sv_over_su);
+        }
+        grad[k_x] = g_tu;
+        grad[k_x + 1] = g_tv;
+        return Ok((ll, grad));
+    }
+
+    // General heteroskedastic / Truncated-Normal path using fused log_phi_and_mills
+    let h_sv_only = if prep.homosk_v {
+        let tv = omega[0];
+        if tv.abs() > 60.0 {
+            return Err(SfError::NumericalError(
+                "variance log-scale exceeded +-60".to_string(),
+            ));
+        }
+        let sv2 = tv.exp();
+        Some((sv2, sv2.sqrt()))
+    } else {
+        None
+    };
+
     for i in start..end {
         let x_row = prep.x.row(i);
         let mut xb = 0.0;
@@ -360,48 +550,68 @@ fn eval_slice_ll_grad(
         let e = prep.y[i] - xb;
 
         let zu_row = prep.z_u.row(i);
-        let mut tau_u = 0.0;
-        for j in 0..p_u {
-            tau_u += zu_row[j] * gamma[j];
-        }
+        let (su2, su) = if homosk_both {
+            (h_su2, h_su)
+        } else {
+            let mut tau_u = 0.0;
+            for j in 0..p_u {
+                tau_u += zu_row[j] * gamma[j];
+            }
+            if tau_u.abs() > 60.0 {
+                return Err(SfError::NumericalError(
+                    "variance log-scale exceeded +-60".to_string(),
+                ));
+            }
+            let v = tau_u.exp();
+            (v, v.sqrt())
+        };
         let wv_row = prep.w_v.row(i);
-        let mut tau_v = 0.0;
-        for j in 0..p_v {
-            tau_v += wv_row[j] * omega[j];
-        }
-
-        if tau_u.abs() > 60.0 || tau_v.abs() > 60.0 {
-            return Err(SfError::NumericalError(
-                "variance log-scale exceeded +-60".to_string(),
-            ));
-        }
-        let su2 = tau_u.exp();
-        let sv2 = tau_v.exp();
-        let su = su2.sqrt();
-        let sv = sv2.sqrt();
+        let (sv2, sv) = if let Some(pair) = h_sv_only {
+            pair
+        } else {
+            let mut tau_v = 0.0;
+            for j in 0..p_v {
+                tau_v += wv_row[j] * omega[j];
+            }
+            if tau_v.abs() > 60.0 {
+                return Err(SfError::NumericalError(
+                    "variance log-scale exceeded +-60".to_string(),
+                ));
+            }
+            let v = tau_v.exp();
+            (v, v.sqrt())
+        };
 
         let (li, d_e, d_mu, d_tu, d_tv) = match prep.dist {
             CrossSectionDist::HalfNormal => {
                 let s2 = su2 + sv2;
+                let inv_s2 = 1.0 / s2;
                 let sig = s2.sqrt();
                 let lam = su / sv;
                 let a = -s * e * lam / sig;
-                let (m_a, _, _) = inv_mills_with_derivs(a);
-                let li = -0.5 * ln_pi_over_2 - 0.5 * s2.ln() + log_norm_cdf(a) - 0.5 * (e * e) / s2;
-                let d_e = -m_a * (s * lam / sig) - e / s2;
-                let d_tu =
-                    -0.5 * su2 / s2 + m_a * (0.5 * a * sv2 / s2) + 0.5 * (e * e) * su2 / (s2 * s2);
-                let d_tv = -0.5 * sv2 / s2 - m_a * (0.5 * a * (su2 + 2.0 * sv2) / s2)
-                    + 0.5 * (e * e) * sv2 / (s2 * s2);
+                let (lp_a, m_a) = log_phi_and_mills(a);
+                let e2 = e * e;
+                let li = -0.5 * ln_pi_over_2 - 0.5 * s2.ln() + lp_a - 0.5 * e2 * inv_s2;
+                let d_e = -m_a * (s * lam / sig) - e * inv_s2;
+                let d_tu = -0.5 * su2 * inv_s2
+                    + m_a * (0.5 * a * sv2 * inv_s2)
+                    + 0.5 * e2 * su2 * inv_s2 * inv_s2;
+                let d_tv = -0.5 * sv2 * inv_s2 - m_a * (0.5 * a * (su2 + 2.0 * sv2) * inv_s2)
+                    + 0.5 * e2 * sv2 * inv_s2 * inv_s2;
                 (li, d_e, 0.0, d_tu, d_tv)
             }
             CrossSectionDist::Exponential => {
-                let a = -s * e / sv - sv / su;
-                let (m_a, _, _) = inv_mills_with_derivs(a);
-                let li = -su.ln() + 0.5 * sv2 / su2 + s * e / su + log_norm_cdf(a);
-                let d_e = s / su - m_a * (s / sv);
-                let d_tu = -0.5 - 0.5 * sv2 / su2 - 0.5 * s * e / su + 0.5 * m_a * (sv / su);
-                let d_tv = 0.5 * sv2 / su2 + m_a * (0.5 * s * e / sv - 0.5 * sv / su);
+                let inv_su = 1.0 / su;
+                let inv_sv = 1.0 / sv;
+                let sv_over_su = sv * inv_su;
+                let sv2_over_su2 = sv2 / su2;
+                let a = -s * e * inv_sv - sv_over_su;
+                let (lp_a, m_a) = log_phi_and_mills(a);
+                let li = -su.ln() + 0.5 * sv2_over_su2 + s * e * inv_su + lp_a;
+                let d_e = s * inv_su - m_a * (s * inv_sv);
+                let d_tu =
+                    -0.5 - 0.5 * sv2_over_su2 - 0.5 * s * e * inv_su + 0.5 * m_a * sv_over_su;
+                let d_tv = 0.5 * sv2_over_su2 + m_a * (0.5 * s * e * inv_sv - 0.5 * sv_over_su);
                 (li, d_e, 0.0, d_tu, d_tv)
             }
             CrossSectionDist::TruncatedNormal => {
@@ -411,29 +621,29 @@ fn eval_slice_ll_grad(
                     mu += zmu_row[j] * delta[j];
                 }
                 let s2 = su2 + sv2;
+                let inv_s2 = 1.0 / s2;
                 let sig = s2.sqrt();
                 let a1 = mu * sv / (su * sig);
                 let a2 = s * e * su / (sv * sig);
                 let a = a1 - a2;
                 let b = mu / su;
-                let (m_a, _, _) = inv_mills_with_derivs(a);
-                let (m_b, _, _) = inv_mills_with_derivs(b);
+                let (lp_a, m_a) = log_phi_and_mills(a);
+                let (lp_b, m_b) = log_phi_and_mills(b);
                 let d_comp = s * e + mu;
+                let d_comp2 = d_comp * d_comp;
 
-                let li = -0.5 * ln_2pi - 0.5 * s2.ln() - 0.5 * (d_comp * d_comp) / s2
-                    + log_norm_cdf(a)
-                    - log_norm_cdf(b);
-                let d_e = -s * d_comp / s2 - m_a * (s * su / (sv * sig));
-                let d_mu = -d_comp / s2 + m_a * (sv / (su * sig)) - m_b / su;
+                let li = -0.5 * ln_2pi - 0.5 * s2.ln() - 0.5 * d_comp2 * inv_s2 + lp_a - lp_b;
+                let d_e = -s * d_comp * inv_s2 - m_a * (s * su / (sv * sig));
+                let d_mu = -d_comp * inv_s2 + m_a * (sv / (su * sig)) - m_b / su;
 
-                let da_dtu = -0.5 * (a1 * (s2 + su2) + a2 * sv2) / s2;
-                let da_dtv = 0.5 * (a1 * su2 + a2 * (s2 + sv2)) / s2;
-                let d_tu = -0.5 * su2 / s2
-                    + 0.5 * (d_comp * d_comp) * su2 / (s2 * s2)
+                let da_dtu = -0.5 * (a1 * (s2 + su2) + a2 * sv2) * inv_s2;
+                let da_dtv = 0.5 * (a1 * su2 + a2 * (s2 + sv2)) * inv_s2;
+                let d_tu = -0.5 * su2 * inv_s2
+                    + 0.5 * d_comp2 * su2 * inv_s2 * inv_s2
                     + m_a * da_dtu
                     + 0.5 * m_b * b;
                 let d_tv =
-                    -0.5 * sv2 / s2 + 0.5 * (d_comp * d_comp) * sv2 / (s2 * s2) + m_a * da_dtv;
+                    -0.5 * sv2 * inv_s2 + 0.5 * d_comp2 * sv2 * inv_s2 * inv_s2 + m_a * da_dtv;
                 (li, d_e, d_mu, d_tu, d_tv)
             }
         };
@@ -465,20 +675,141 @@ fn eval_slice_ll_grad(
     Ok((ll, grad))
 }
 
+/// Evaluates observation-level score matrix `S` (`N x d`), where row `i` is `d(ll_i)/d(theta)`.
+fn eval_cross_section_obs_scores(
+    prep: &PreparedCrossSection,
+    theta: &[f64],
+) -> Result<DenseMatrix, SfError> {
+    let k_x = prep.k_x;
+    let p_mu = prep.p_mu;
+    let p_u = prep.p_u;
+    let p_v = prep.p_v;
+    let d = k_x + p_mu + p_u + p_v;
+    let beta = &theta[..k_x];
+    let delta = &theta[k_x..k_x + p_mu];
+    let gamma = &theta[k_x + p_mu..k_x + p_mu + p_u];
+    let omega = &theta[k_x + p_mu + p_u..];
+    let s = prep.s;
+
+    let mut scores = DenseMatrix::zeros(prep.n, d);
+    for i in 0..prep.n {
+        let x_row = prep.x.row(i);
+        let mut xb = 0.0;
+        for j in 0..k_x {
+            xb += x_row[j] * beta[j];
+        }
+        let e = prep.y[i] - xb;
+
+        let zu_row = prep.z_u.row(i);
+        let mut tau_u = 0.0;
+        for j in 0..p_u {
+            tau_u += zu_row[j] * gamma[j];
+        }
+        let wv_row = prep.w_v.row(i);
+        let mut tau_v = 0.0;
+        for j in 0..p_v {
+            tau_v += wv_row[j] * omega[j];
+        }
+        let su2 = tau_u.exp();
+        let sv2 = tau_v.exp();
+        let su = su2.sqrt();
+        let sv = sv2.sqrt();
+
+        let (d_e, d_mu, d_tu, d_tv) = match prep.dist {
+            CrossSectionDist::HalfNormal => {
+                let s2 = su2 + sv2;
+                let inv_s2 = 1.0 / s2;
+                let sig = s2.sqrt();
+                let lam = su / sv;
+                let a = -s * e * lam / sig;
+                let (_, m_a) = log_phi_and_mills(a);
+                let e2 = e * e;
+                let d_e = -m_a * (s * lam / sig) - e * inv_s2;
+                let d_tu = -0.5 * su2 * inv_s2
+                    + m_a * (0.5 * a * sv2 * inv_s2)
+                    + 0.5 * e2 * su2 * inv_s2 * inv_s2;
+                let d_tv = -0.5 * sv2 * inv_s2 - m_a * (0.5 * a * (su2 + 2.0 * sv2) * inv_s2)
+                    + 0.5 * e2 * sv2 * inv_s2 * inv_s2;
+                (d_e, 0.0, d_tu, d_tv)
+            }
+            CrossSectionDist::Exponential => {
+                let inv_su = 1.0 / su;
+                let inv_sv = 1.0 / sv;
+                let sv_over_su = sv * inv_su;
+                let sv2_over_su2 = sv2 / su2;
+                let a = -s * e * inv_sv - sv_over_su;
+                let (_, m_a) = log_phi_and_mills(a);
+                let d_e = s * inv_su - m_a * (s * inv_sv);
+                let d_tu =
+                    -0.5 - 0.5 * sv2_over_su2 - 0.5 * s * e * inv_su + 0.5 * m_a * sv_over_su;
+                let d_tv = 0.5 * sv2_over_su2 + m_a * (0.5 * s * e * inv_sv - 0.5 * sv_over_su);
+                (d_e, 0.0, d_tu, d_tv)
+            }
+            CrossSectionDist::TruncatedNormal => {
+                let zmu_row = prep.z_mu.row(i);
+                let mut mu = 0.0;
+                for j in 0..p_mu {
+                    mu += zmu_row[j] * delta[j];
+                }
+                let s2 = su2 + sv2;
+                let inv_s2 = 1.0 / s2;
+                let sig = s2.sqrt();
+                let a1 = mu * sv / (su * sig);
+                let a2 = s * e * su / (sv * sig);
+                let a = a1 - a2;
+                let b = mu / su;
+                let (_, m_a) = log_phi_and_mills(a);
+                let (_, m_b) = log_phi_and_mills(b);
+                let d_comp = s * e + mu;
+                let d_comp2 = d_comp * d_comp;
+                let d_e = -s * d_comp * inv_s2 - m_a * (s * su / (sv * sig));
+                let d_mu = -d_comp * inv_s2 + m_a * (sv / (su * sig)) - m_b / su;
+                let da_dtu = -0.5 * (a1 * (s2 + su2) + a2 * sv2) * inv_s2;
+                let da_dtv = 0.5 * (a1 * su2 + a2 * (s2 + sv2)) * inv_s2;
+                let d_tu = -0.5 * su2 * inv_s2
+                    + 0.5 * d_comp2 * su2 * inv_s2 * inv_s2
+                    + m_a * da_dtu
+                    + 0.5 * m_b * b;
+                let d_tv =
+                    -0.5 * sv2 * inv_s2 + 0.5 * d_comp2 * sv2 * inv_s2 * inv_s2 + m_a * da_dtv;
+                (d_e, d_mu, d_tu, d_tv)
+            }
+        };
+
+        let s_row = scores.row_mut(i);
+        for j in 0..k_x {
+            s_row[j] = -d_e * x_row[j];
+        }
+        if p_mu > 0 {
+            let zmu_row = prep.z_mu.row(i);
+            for j in 0..p_mu {
+                s_row[k_x + j] = d_mu * zmu_row[j];
+            }
+        }
+        for j in 0..p_u {
+            s_row[k_x + p_mu + j] = d_tu * zu_row[j];
+        }
+        for j in 0..p_v {
+            s_row[k_x + p_mu + p_u + j] = d_tv * wv_row[j];
+        }
+    }
+    Ok(scores)
+}
+
 fn eval_prepared_ll_grad(
     prep: &PreparedCrossSection,
     theta: &[f64],
 ) -> Result<(f64, Vec<f64>), SfError> {
     let n = prep.n;
     let d = theta.len();
-    if n < 512 {
+    if n < 4096 {
         return eval_slice_ll_grad(prep, theta, 0, n);
     }
     let workers = thread::available_parallelism()
         .map(|v| v.get())
         .unwrap_or(1)
         .min(8)
-        .min(n / 256)
+        .min(n / 2048)
         .max(1);
     if workers <= 1 {
         return eval_slice_ll_grad(prep, theta, 0, n);
@@ -834,8 +1165,8 @@ pub fn fit_cross_section(spec: &CrossSectionSpec) -> Result<CrossSectionFit, SfE
     let starts = build_starts(&prep, &ols.beta, ols.sigma2, &skewness);
 
     let mut opts_bounded = spec.optim.clone();
+    let d = prep.k_x + prep.p_mu + prep.p_u + prep.p_v;
     if opts_bounded.bounds.is_none() {
-        let d = prep.k_x + prep.p_mu + prep.p_u + prep.p_v;
         let mut b = vec![(-1e6, 1e6); d];
         for bound in b.iter_mut().skip(prep.k_x + prep.p_mu) {
             *bound = (-28.0, 24.0);
@@ -843,17 +1174,49 @@ pub fn fit_cross_section(spec: &CrossSectionSpec) -> Result<CrossSectionFit, SfE
         opts_bounded.bounds = Some(b);
     }
 
-    let opt = multi_start_maximize(&starts, &opts_bounded, |th| {
-        let (ll, g) = eval_prepared_ll_grad(&prep, th)?;
-        let neg_g: Vec<f64> = g.into_iter().map(|v| -v).collect();
-        Ok((-ll, neg_g))
-    })?;
+    // Homoskedastic HalfNormal & Exponential have globally well-behaved likelihoods;
+    // try the primary start first and only launch fallback starts if needed.
+    let homosk_simple = prep.homosk_u
+        && prep.homosk_v
+        && matches!(
+            prep.dist,
+            CrossSectionDist::HalfNormal | CrossSectionDist::Exponential
+        );
+    let opt = if homosk_simple && !starts.is_empty() {
+        let primary = multi_start_maximize(&starts[..1], &opts_bounded, |th| {
+            let (ll, g) = eval_prepared_ll_grad(&prep, th)?;
+            let neg_g: Vec<f64> = g.into_iter().map(|v| -v).collect();
+            Ok((-ll, neg_g))
+        })?;
+        if primary.converged && primary.grad_inf_norm <= 1e-5 {
+            primary
+        } else {
+            multi_start_maximize(&starts, &opts_bounded, |th| {
+                let (ll, g) = eval_prepared_ll_grad(&prep, th)?;
+                let neg_g: Vec<f64> = g.into_iter().map(|v| -v).collect();
+                Ok((-ll, neg_g))
+            })?
+        }
+    } else {
+        multi_start_maximize(&starts, &opts_bounded, |th| {
+            let (ll, g) = eval_prepared_ll_grad(&prep, th)?;
+            let neg_g: Vec<f64> = g.into_iter().map(|v| -v).collect();
+            Ok((-ll, neg_g))
+        })?
+    };
 
     let theta = opt.params;
-    let (vcov, se_all, hessian_repaired) = hessian_covariance(&theta, |th| {
+    let (oim_cov, oim_se, oim_repaired) = hessian_covariance(&theta, |th| {
         let (_, g) = eval_prepared_ll_grad(&prep, th)?;
         Ok(g.into_iter().map(|v| -v).collect())
     })?;
+    let (vcov, se_all, vce_repaired) = if spec.vce == VceType::Oim {
+        (oim_cov, oim_se, false)
+    } else {
+        let scores = eval_cross_section_obs_scores(&prep, &theta)?;
+        apply_vce(&oim_cov, &scores, spec.vce, spec.clusters.as_deref())?
+    };
+    let hessian_repaired = oim_repaired || vce_repaired;
 
     let k_x = prep.k_x;
     let p_mu = prep.p_mu;
@@ -870,50 +1233,108 @@ pub fn fit_cross_section(spec: &CrossSectionSpec) -> Result<CrossSectionFit, SfE
     let gamma_se = se_all[k_x + p_mu..k_x + p_mu + p_u].to_vec();
     let omega_se = se_all[k_x + p_mu + p_u..].to_vec();
 
-    let mut efficiency = Vec::with_capacity(prep.n);
-    let mut sum_su = 0.0;
-    let mut sum_sv = 0.0;
-
-    for i in 0..prep.n {
-        let x_row = prep.x.row(i);
-        let mut xb = 0.0;
-        for j in 0..k_x {
-            xb += x_row[j] * beta[j];
-        }
-        let e = prep.y[i] - xb;
-
-        let mut tu = 0.0;
-        for (j, &gj) in gamma.iter().enumerate() {
-            tu += prep.z_u.get(i, j) * gj;
-        }
-        let mut tw = 0.0;
-        for (j, &oj) in omega.iter().enumerate() {
-            tw += prep.w_v.get(i, j) * oj;
-        }
-        let su2 = tu.exp();
-        let sv2 = tw.exp();
-        let su = su2.sqrt();
-        let sv = sv2.sqrt();
-        sum_su += su;
-        sum_sv += sv;
-
-        let (mu_star, sig_star) = match prep.dist {
-            CrossSectionDist::HalfNormal => {
-                let s2 = su2 + sv2;
-                (-prep.s * e * su2 / s2, (su * sv) / s2.sqrt())
-            }
-            CrossSectionDist::Exponential => (-prep.s * e - sv2 / su, sv),
-            CrossSectionDist::TruncatedNormal => {
-                let mut mu = 0.0;
-                for (j, &dj) in delta.iter().enumerate() {
-                    mu += prep.z_mu.get(i, j) * dj;
+    let score_range =
+        |start: usize, end: usize| -> Result<(Vec<EfficiencyScore>, f64, f64), SfError> {
+            let mut out = Vec::with_capacity(end - start);
+            let mut s_su = 0.0;
+            let mut s_sv = 0.0;
+            let h_su2 = if prep.homosk_u { gamma[0].exp() } else { 0.0 };
+            let h_sv2 = if prep.homosk_v { omega[0].exp() } else { 0.0 };
+            let h_su = h_su2.sqrt();
+            let h_sv = h_sv2.sqrt();
+            for i in start..end {
+                let x_row = prep.x.row(i);
+                let mut xb = 0.0;
+                for j in 0..k_x {
+                    xb += x_row[j] * beta[j];
                 }
-                let s2 = su2 + sv2;
-                ((sv2 * mu - prep.s * e * su2) / s2, (su * sv) / s2.sqrt())
+                let e = prep.y[i] - xb;
+                let (su2, su) = if prep.homosk_u {
+                    (h_su2, h_su)
+                } else {
+                    let mut tu = 0.0;
+                    for (j, &gj) in gamma.iter().enumerate() {
+                        tu += prep.z_u.get(i, j) * gj;
+                    }
+                    let v = tu.exp();
+                    (v, v.sqrt())
+                };
+                let (sv2, sv) = if prep.homosk_v {
+                    (h_sv2, h_sv)
+                } else {
+                    let mut tw = 0.0;
+                    for (j, &oj) in omega.iter().enumerate() {
+                        tw += prep.w_v.get(i, j) * oj;
+                    }
+                    let v = tw.exp();
+                    (v, v.sqrt())
+                };
+                s_su += su;
+                s_sv += sv;
+
+                let (mu_star, sig_star) = match prep.dist {
+                    CrossSectionDist::HalfNormal => {
+                        let s2 = su2 + sv2;
+                        (-prep.s * e * su2 / s2, (su * sv) / s2.sqrt())
+                    }
+                    CrossSectionDist::Exponential => (-prep.s * e - sv2 / su, sv),
+                    CrossSectionDist::TruncatedNormal => {
+                        let mut mu = 0.0;
+                        for (j, &dj) in delta.iter().enumerate() {
+                            mu += prep.z_mu.get(i, j) * dj;
+                        }
+                        let s2 = su2 + sv2;
+                        ((sv2 * mu - prep.s * e * su2) / s2, (su * sv) / s2.sqrt())
+                    }
+                };
+                out.push(score_from_cond_trunc_norm(mu_star, sig_star, spec.alpha)?);
             }
+            Ok((out, s_su, s_sv))
         };
-        efficiency.push(score_from_cond_trunc_norm(mu_star, sig_star, spec.alpha)?);
-    }
+
+    let (efficiency, sum_su, sum_sv) = if prep.n < 4096 {
+        score_range(0, prep.n)?
+    } else {
+        let workers = thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(prep.n / 2048)
+            .max(1);
+        let chunk = prep.n.div_ceil(workers);
+        type ScoreChunkResult = Result<(Vec<EfficiencyScore>, f64, f64), SfError>;
+        let mut parts: Vec<ScoreChunkResult> = Vec::with_capacity(workers);
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let s0 = w * chunk;
+                let e0 = ((w + 1) * chunk).min(prep.n);
+                if s0 >= e0 {
+                    continue;
+                }
+                let f_ref = &score_range;
+                handles.push(scope.spawn(move || f_ref(s0, e0)));
+            }
+            for h in handles {
+                match h.join() {
+                    Ok(r) => parts.push(r),
+                    Err(_) => parts.push(Err(SfError::NumericalError(
+                        "efficiency worker thread panicked".to_string(),
+                    ))),
+                }
+            }
+        });
+        let mut eff = Vec::with_capacity(prep.n);
+        let mut tot_su = 0.0;
+        let mut tot_sv = 0.0;
+        for part in parts {
+            let (mut v, su_p, sv_p) = part?;
+            eff.append(&mut v);
+            tot_su += su_p;
+            tot_sv += sv_p;
+        }
+        (eff, tot_su, tot_sv)
+    };
 
     let inv_n = 1.0 / (prep.n as f64);
     let sigma_u = sum_su * inv_n;
@@ -930,6 +1351,8 @@ pub fn fit_cross_section(spec: &CrossSectionSpec) -> Result<CrossSectionFit, SfE
 
     let efficiency_summary = summarize_scores(&efficiency);
     let marginal_effects = compute_wang_marginal_effects(&prep, spec, &theta, &vcov);
+    let (wald_chi2, wald_df) = wald_joint_slopes(&prep.x, &beta, &vcov)?;
+    let wald_p_value = chi2_sf(wald_chi2, wald_df);
 
     Ok(CrossSectionFit {
         frontier: spec.frontier,
@@ -964,5 +1387,10 @@ pub fn fit_cross_section(spec: &CrossSectionSpec) -> Result<CrossSectionFit, SfE
         grad_inf_norm: opt.grad_inf_norm,
         iterations: opt.iterations,
         hessian_repaired,
+        vce: spec.vce,
+        wald_chi2,
+        wald_df,
+        wald_p_value,
+        dropped_x_cols: prep.dropped_x_cols,
     })
 }
