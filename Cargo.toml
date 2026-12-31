@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/sfpanel-core", "crates/sfpanel-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "General-purpose cross-sectional and panel Stochastic Frontier Analysis engine (Half-Normal, Exponential, Truncated-Normal, BC95, Wang 2002, Pitt-Lee, BC92, Greene TFE/CSW2014 & TRE, KLH 2014 4-component, Karakaplan-Kutlu 2017 endogenous SFA) in pure std Rust"
+readme = "README.md"
+keywords = ["stochastic-frontier", "econometrics", "panel-data", "efficiency", "sfa"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

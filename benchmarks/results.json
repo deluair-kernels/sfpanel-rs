@@ -1,0 +1,36 @@
+{
+  "repo": "sfpanel-rs",
+  "crate": "sfpanel",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:56:51Z",
+  "primary_host": "m5",
+  "workload": "Greene (2005) TRE Halton QMC SMLE (250 panels x 6 periods = 1,500 obs, 100 Halton draws)",
+  "engines": {
+    "rust_m5": {
+      "median_ms": 575.394,
+      "scale_ms_median": 575.394,
+      "peak_rss_mib": 5.297,
+      "n_obs": 1500,
+      "threads": "auto (<= 8 via std::thread::scope)"
+    },
+    "python_m5": {
+      "median_ms": 3623.431,
+      "scale_ms_median": 3623.431,
+      "peak_rss_mib": 119.125,
+      "n_obs": 1500
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 6.3
+  },
+  "parity": {
+    "max_abs_diff": 2.8128800844129387e-08,
+    "max_rel_diff": 9.27242421347108e-09,
+    "ll_grad_max_abs_diff": 1.1368683772161603e-12,
+    "wang2002_mle_max_abs_diff": 4.76366146529017e-09,
+    "tre_halton_mle_max_abs_diff": 2.8128800844129387e-08,
+    "prod_vs_cost_beta_symmetry_diff": 0.0,
+    "csw2014_sigma_v_err": 0.02776082606630237,
+    "dummy_tfe_sigma_v_err": 0.2999991684712809
+  }
+}
